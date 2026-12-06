@@ -183,10 +183,15 @@ def get_agnews_data_loaders(
         tokenizer_name,
         use_fast=True,
         cache_dir=cache_dir,
+        local_files_only=True,
     )
 
-    raw = load_dataset("ag_news", cache_dir=cache_dir)
-
+    raw = load_dataset(
+    "parquet",
+    data_files={
+        "train": "./data/ag_news/train.parquet",
+        "test": "./data/ag_news/test.parquet",
+    },)
     def tokenize_batch(batch):
         return tokenizer(
             batch["text"],
