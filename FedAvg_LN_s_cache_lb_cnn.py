@@ -577,7 +577,7 @@ os.makedirs(
 )
 
 log_file_path = (
-    f'./log_lb/FedAvg_LN_s_cache_'
+    f'./log_lb/FedAvg_LN_s_cache_cnn_'
     f'{dataset}_'
     f'{log_time_str}.log'
 )

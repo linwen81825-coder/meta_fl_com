@@ -405,7 +405,7 @@ os.makedirs(
 )
 
 log_file_path = (
-    f'./log_lb/Meta_LN_s_z_'
+    f'./log_lb/Meta_LN_s_z_cnn_'
     f'{dataset}_'
     f'{log_time_str}.log'
 )
@@ -447,7 +447,7 @@ meta_sample_number = 1000
 
 # FL model parameters
 lr = 0.025
-min_lr = 0.0001
+min_lr = 0.001
 decay_factor = 0.996
 
 # Meta model parameters

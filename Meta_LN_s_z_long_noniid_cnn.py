@@ -416,7 +416,7 @@ os.makedirs(
 )
 
 log_file_path = (
-    f'./log_long_noniid/Meta_LN_s_z_'
+    f'./log_long_noniid/Meta_LN_s_z_cnn_'
     f'{dataset}_'
     f'{log_time_str}.log'
 )
