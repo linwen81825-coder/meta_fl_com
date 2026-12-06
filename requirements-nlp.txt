@@ -1,0 +1,5 @@
+# The repository already needs PyTorch. Install the following NLP additions:
+datasets>=2.18.0
+transformers>=4.38.0
+numpy>=1.24.0
+pytest>=7.0.0
