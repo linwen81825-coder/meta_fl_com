@@ -61,6 +61,22 @@ def expert_location(param_name: str):
     return int(match.group(1)), int(match.group(2))
 
 
+def make_optimizer_params_leaf(model):
+    """Return trainable leaf tensors and re-register them on the MetaModule.
+
+    The model stores its differentiable weights as buffers for MetaModule
+    compatibility. Moving such buffers to CUDA can make them non-leaf tensors;
+    torch.optim.SGD rejects those. Detaching and re-registering each tensor
+    preserves its value while making it a fresh leaf for ordinary FedAvg SGD.
+    """
+    optimizer_params = []
+    for name, param in list(model.named_params(model)):
+        leaf_param = param.detach().requires_grad_(True)
+        model.set_param(model, name, leaf_param)
+        optimizer_params.append(leaf_param)
+    return optimizer_params
+
+
 def local_train(
     model,
     train_loader,
@@ -256,7 +272,7 @@ def main():
                 global_model.state_dict(), strict=True
             )
             optimizer = torch.optim.SGD(
-                client_model.params(),
+                make_optimizer_params_leaf(client_model),
                 lr=current_lr,
                 momentum=args.momentum,
                 weight_decay=args.weight_decay,
