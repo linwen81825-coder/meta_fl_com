@@ -120,7 +120,12 @@ class Top2SparseMoE(MetaModule):
 
         self.last_selected_experts = None
         self.last_expert_counts = None
+        # Meta input frequency follows the CNN implementation:
+        # assignment count divided by valid-token count (sum equals top_k).
         self.last_expert_frequency = None
+        # Normalized assignment fraction (sum equals 1), used only by the
+        # Switch-style load-balancing auxiliary objective.
+        self.last_expert_load_fraction = None
         self.last_load_balance_loss = None
         self.last_valid_token_count = 0
 
@@ -177,19 +182,24 @@ class Top2SparseMoE(MetaModule):
         counts = torch.bincount(
             selected_experts.reshape(-1), minlength=self.num_experts
         ).to(device=x.device, dtype=torch.float32)
-        expert_fraction = counts / (
-            float(valid_x.size(0) * self.top_k)
-        )
+        # Keep two distinct scales:
+        # - Meta feature: count / valid-token-count, matching the CNN code;
+        #   each token contributes top_k assignments, so the vector sums to top_k.
+        # - Auxiliary balancing fraction: count / (valid-token-count * top_k),
+        #   so the vector sums to 1 as required by the balancing objective.
+        expert_activation_frequency = counts / float(valid_x.size(0))
+        expert_load_fraction = counts / float(valid_x.size(0) * self.top_k)
         router_probability = gate_probs.mean(dim=0)
 
         # Switch-style auxiliary balancing objective, adapted for Top-2 routing.
         load_balance_loss = self.num_experts * torch.sum(
-            expert_fraction.detach() * router_probability
+            expert_load_fraction.detach() * router_probability
         )
 
         self.last_selected_experts = selected_experts.detach()
         self.last_expert_counts = counts.detach()
-        self.last_expert_frequency = expert_fraction.detach()
+        self.last_expert_frequency = expert_activation_frequency.detach()
+        self.last_expert_load_fraction = expert_load_fraction.detach()
         self.last_load_balance_loss = load_balance_loss
         self.last_valid_token_count = int(valid_x.size(0))
 
