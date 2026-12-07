@@ -2,7 +2,7 @@
 
 The aggregation design follows Meta_LN_s_z_lb_cnn.py:
 - per-client pseudo-gradients are computed from cross-entropy + load balancing;
-- the meta network receives standardized client CE loss and expert frequency;
+- the meta network receives standardized client CE loss and per-layer expert activation frequency (assignments per valid token);
 - each expert is aggregated with its own client weights;
 - all non-expert parameters use equal-weight FedAvg;
 - a balanced metadata batch updates the meta network through the pseudo model.
@@ -29,7 +29,7 @@ EXPERT_PATTERN = re.compile(r"^layers\.(\d+)\.moe\.experts\.(\d+)\.")
 
 
 class ClientExpertWeightNet(nn.Module):
-    def __init__(self, hidden_size: int = 128):
+    def __init__(self, hidden_size: int = 500):
         super().__init__()
         self.network = nn.Sequential(
             nn.Linear(2, hidden_size),
@@ -214,9 +214,9 @@ def parse_args():
         choices=sorted(DATASET_NUM_CLASSES),
     )
     parser.add_argument("--num_clients", type=int, default=100)
-    parser.add_argument("--num_rounds", type=int, default=100)
+    parser.add_argument("--num_rounds", type=int, default=1000)
     parser.add_argument("--batch_size", type=int, default=32)
-    parser.add_argument("--meta_batch_size", type=int, default=32)
+    parser.add_argument("--meta_batch_size", type=int, default=128)
     parser.add_argument("--metadata_size", type=int, default=1000)
     parser.add_argument("--max_length", type=int, default=128)
     parser.add_argument("--tokenizer_name", default="bert-base-uncased")
@@ -231,10 +231,10 @@ def parse_args():
     parser.add_argument("--top_k", type=int, default=2)
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--local_batches", type=int, default=1)
-    parser.add_argument("--lr", type=float, default=0.01)
-    parser.add_argument("--min_lr", type=float, default=0.0005)
-    parser.add_argument("--load_balance_coef", type=float, default=0.01)
-    parser.add_argument("--meta_hidden_size", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=0.025)
+    parser.add_argument("--min_lr", type=float, default=0.001)
+    parser.add_argument("--load_balance_coef", type=float, default=0.0)
+    parser.add_argument("--meta_hidden_size", type=int, default=500)
     parser.add_argument("--meta_lr", type=float, default=1e-4)
     parser.add_argument("--weight_decay", type=float, default=1e-4)
     parser.add_argument("--seed", type=int, default=649)
@@ -306,6 +306,9 @@ def main():
         f"num_clients={args.num_clients}",
         f"num_rounds={args.num_rounds}",
         f"batch_size={args.batch_size}",
+        f"meta_batch_size={args.meta_batch_size}",
+        f"meta_hidden_size={args.meta_hidden_size}",
+        f"meta_lr={args.meta_lr}",
         f"metadata_size={args.metadata_size}",
         f"use_dirichlet={args.use_dirichlet}",
         f"dirichlet_alpha={args.dirichlet_alpha}",
@@ -319,7 +322,8 @@ def main():
         "routing=token_level_top2",
         "expert_aggregation=meta_mlp_client_expert_weights",
         "nonexpert_aggregation=fedavg_equal_client_weights",
-        "meta_input=standardized_client_ce_loss,per_layer_expert_token_frequency",
+        "meta_input=standardized_client_ce_loss,per_layer_expert_activation_frequency",
+        "meta_frequency_definition=expert_assignment_count_per_valid_token_sum_top_k",
         f"load_balance_coef={args.load_balance_coef}",
         f"lr={args.lr}",
         f"min_lr={args.min_lr}",
