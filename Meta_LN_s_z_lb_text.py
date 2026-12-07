@@ -21,7 +21,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from dataset.dataSplit_text import get_agnews_data_loaders
+from dataset.dataSplit_text import DATASET_NUM_CLASSES, get_text_data_loaders
 from model.switch_transformer import Top2MoETransformer
 
 
@@ -64,7 +64,7 @@ def set_seed(seed: int):
 def build_model(args, vocab_size: int):
     return Top2MoETransformer(
         vocab_size=vocab_size,
-        num_classes=4,
+        num_classes=DATASET_NUM_CLASSES[args.dataset],
         max_length=args.max_length,
         hidden_dim=args.hidden_dim,
         num_heads=args.num_heads,
@@ -206,9 +206,13 @@ def evaluate(model, loader, criterion, device):
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Meta-FL Top-2 MoE Transformer on AG News."
+        description="Meta-FL Top-2 MoE Transformer for text classification."
     )
-    parser.add_argument("--dataset", default="ag_news", choices=["ag_news"])
+    parser.add_argument(
+        "--dataset",
+        default="ag_news",
+        choices=sorted(DATASET_NUM_CLASSES),
+    )
     parser.add_argument("--num_clients", type=int, default=100)
     parser.add_argument("--num_rounds", type=int, default=100)
     parser.add_argument("--batch_size", type=int, default=32)
@@ -257,7 +261,8 @@ def main():
         test_loader,
         meta_loader,
         tokenizer,
-    ) = get_agnews_data_loaders(
+    ) = get_text_data_loaders(
+        dataset=args.dataset,
         num_clients=args.num_clients,
         fl_batch_size=args.batch_size,
         meta_batch_size=args.meta_batch_size,
@@ -289,14 +294,14 @@ def main():
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_path = os.path.join(
-        args.save_dir, f"meta_top2_agnews_{timestamp}.log"
+        args.save_dir, f"meta_top2_{args.dataset}_{timestamp}.log"
     )
     best_accuracy = 0.0
 
     config_lines = [
         "EXPERIMENT_CONFIG_BEGIN",
         "method=meta_expert_aggregation",
-        "dataset=ag_news",
+        f"dataset={args.dataset}",
         f"device={device}",
         f"num_clients={args.num_clients}",
         f"num_rounds={args.num_rounds}",
@@ -460,7 +465,9 @@ def main():
         }
         torch.save(
             checkpoint,
-            os.path.join(args.save_dir, "meta_top2_agnews_latest.pt"),
+            os.path.join(
+                args.save_dir, f"meta_top2_{args.dataset}_latest.pt"
+            ),
         )
 
     print(f"Training log: {log_path}", flush=True)

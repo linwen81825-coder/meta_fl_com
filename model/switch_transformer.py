@@ -283,7 +283,7 @@ class MetaMoEEncoderLayer(MetaModule):
 
 
 class Top2MoETransformer(MetaModule):
-    """Small Transformer encoder for AG News with four Top-2-routed experts."""
+    """Small Transformer encoder for multi-class text classification with Top-2 MoE."""
 
     def __init__(
         self,

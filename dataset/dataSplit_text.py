@@ -1,18 +1,25 @@
-"""AG News text data pipeline for federated text classification.
+"""Local-Parquet text data pipeline for federated text classification.
 
-The original image data pipeline is intentionally left unchanged.
-This module reserves a class-balanced metadata subset and partitions the
-remaining AG News training examples across clients.
+Supports AG News, DBPedia-14, and Yelp Review Full. A class-balanced
+metadata subset is reserved before IID or equal-size Dirichlet partitioning.
 """
 
 from __future__ import annotations
 
 import random
+from pathlib import Path
 from typing import List, Sequence, Tuple
 
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset, Subset
+
+
+DATASET_NUM_CLASSES = {
+    "ag_news": 4,
+    "dbpedia_14": 14,
+    "yelp_review_full": 5,
+}
 
 
 class EncodedHFDataset(Dataset):
@@ -146,7 +153,8 @@ def _dirichlet_partition_equal_size(
     return client_indices
 
 
-def get_agnews_data_loaders(
+def get_text_data_loaders(
+    dataset: str = "ag_news",
     num_clients: int = 100,
     fl_batch_size: int = 32,
     meta_batch_size: int = 32,
@@ -160,6 +168,11 @@ def get_agnews_data_loaders(
     cache_dir: str | None = None,
 ):
     """Return client loaders, test loader, metadata loader, and tokenizer."""
+    if dataset not in DATASET_NUM_CLASSES:
+        raise ValueError(
+            f"Unsupported dataset {dataset!r}. "
+            f"Choose from {sorted(DATASET_NUM_CLASSES)}."
+        )
     if num_clients < 1:
         raise ValueError("num_clients must be at least 1.")
     if fl_batch_size < 1 or meta_batch_size < 1:
@@ -186,15 +199,36 @@ def get_agnews_data_loaders(
         local_files_only=True,
     )
 
+    data_dir = Path("data") / dataset
+    train_path = data_dir / "train.parquet"
+    test_path = data_dir / "test.parquet"
+    missing_files = [
+        str(path) for path in (train_path, test_path) if not path.is_file()
+    ]
+    if missing_files:
+        raise FileNotFoundError(
+            f"Missing local {dataset} Parquet file(s): {missing_files}. "
+            f"Place train.parquet and test.parquet under {data_dir}."
+        )
+
     raw = load_dataset(
-    "parquet",
-    data_files={
-        "train": "./data/ag_news/train.parquet",
-        "test": "./data/ag_news/test.parquet",
-    },)
+        "parquet",
+        data_files={
+            "train": str(train_path),
+            "test": str(test_path),
+        },
+    )
+
     def tokenize_batch(batch):
+        if dataset == "dbpedia_14":
+            texts = [
+                f"{title}. {content}"
+                for title, content in zip(batch["title"], batch["content"])
+            ]
+        else:
+            texts = batch["text"]
         return tokenizer(
-            batch["text"],
+            texts,
             padding="max_length",
             truncation=True,
             max_length=max_length,
@@ -203,14 +237,18 @@ def get_agnews_data_loaders(
     encoded_train = raw["train"].map(
         tokenize_batch,
         batched=True,
-        remove_columns=["text"],
-        desc="Tokenizing AG News train split",
+        remove_columns=[
+            column for column in raw["train"].column_names if column != "label"
+        ],
+        desc=f"Tokenizing {dataset} train split",
     )
     encoded_test = raw["test"].map(
         tokenize_batch,
         batched=True,
-        remove_columns=["text"],
-        desc="Tokenizing AG News test split",
+        remove_columns=[
+            column for column in raw["test"].column_names if column != "label"
+        ],
+        desc=f"Tokenizing {dataset} test split",
     )
 
     columns = ["input_ids", "attention_mask", "label"]
@@ -221,11 +259,11 @@ def get_agnews_data_loaders(
     test_dataset = EncodedHFDataset(encoded_test)
     targets = np.asarray(raw["train"]["label"], dtype=np.int64)
 
-    num_classes = 4
+    num_classes = DATASET_NUM_CLASSES[dataset]
     if len(train_dataset) <= metadata_size:
         raise ValueError(
             f"metadata_size={metadata_size} must be smaller than "
-            f"the AG News training set ({len(train_dataset)})."
+            f"the {dataset} training set ({len(train_dataset)})."
         )
 
     metadata_indices = _balanced_metadata_indices(
@@ -285,7 +323,7 @@ def get_agnews_data_loaders(
 
     client_sizes = [len(indices) for indices in client_indices]
     print(
-        "AG News split | "
+        f"{dataset} split | "
         f"train={len(train_dataset)} | "
         f"metadata={len(metadata_indices)} | "
         f"clients={num_clients} | "
@@ -294,3 +332,8 @@ def get_agnews_data_loaders(
     )
 
     return client_loaders, test_loader, metadata_loader, tokenizer
+
+
+def get_agnews_data_loaders(**kwargs):
+    """Backward-compatible AG News loader."""
+    return get_text_data_loaders(dataset="ag_news", **kwargs)
