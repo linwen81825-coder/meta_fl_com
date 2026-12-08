@@ -221,8 +221,14 @@ def parse_args():
     parser.add_argument("--max_length", type=int, default=128)
     parser.add_argument("--tokenizer_name", default="bert-base-uncased")
     parser.add_argument("--cache_dir", default=None)
-    parser.add_argument("--use_dirichlet", type=parse_bool, default=False)
+    parser.add_argument("--use_dirichlet", type=parse_bool, default=True)
     parser.add_argument("--dirichlet_alpha", type=float, default=0.1)
+    parser.add_argument(
+        "--data_scenario",
+        choices=("none", "global_long_tail", "client_imbalance", "label_noise"),
+        default="none",
+    )
+    parser.add_argument("--imbalanced_factor", type=float, default=2.581)
     parser.add_argument("--num_layers", type=int, default=2)
     parser.add_argument("--hidden_dim", type=int, default=128)
     parser.add_argument("--num_heads", type=int, default=4)
@@ -251,6 +257,11 @@ def main():
         )
     if args.num_clients < 1 or args.num_rounds < 1:
         raise ValueError("num_clients and num_rounds must be positive.")
+    if args.data_scenario != "none" and not args.use_dirichlet:
+        raise ValueError(
+            "The three requested scenarios require --use_dirichlet true "
+            "with --dirichlet_alpha 0.1."
+        )
 
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -271,6 +282,8 @@ def main():
         tokenizer_name=args.tokenizer_name,
         use_dirichlet=args.use_dirichlet,
         dirichlet_alpha=args.dirichlet_alpha,
+        data_scenario=args.data_scenario,
+        imbalanced_factor=args.imbalanced_factor,
         seed=args.seed,
         num_workers=args.num_workers,
         cache_dir=args.cache_dir,
@@ -312,6 +325,8 @@ def main():
         f"metadata_size={args.metadata_size}",
         f"use_dirichlet={args.use_dirichlet}",
         f"dirichlet_alpha={args.dirichlet_alpha}",
+        f"data_scenario={args.data_scenario}",
+        f"imbalanced_factor={args.imbalanced_factor}",
         f"max_length={args.max_length}",
         f"num_layers={args.num_layers}",
         f"hidden_dim={args.hidden_dim}",
