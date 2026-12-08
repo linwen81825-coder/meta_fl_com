@@ -39,6 +39,27 @@ class EncodedHFDataset(Dataset):
             row["label"].long(),
         )
 
+class LabelOverrideSubset(Dataset):
+    """A client-local view with overridden labels; the source dataset stays clean."""
+
+    def __init__(self, dataset, indices, labels):
+        self.dataset = dataset
+        self.indices = np.asarray(indices, dtype=np.int64)
+        self.labels = np.asarray(labels, dtype=np.int64)
+        if len(self.indices) != len(self.labels):
+            raise ValueError("indices and labels must have the same length.")
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, index):
+        input_ids, attention_mask, _ = self.dataset[int(self.indices[index])]
+        return (
+            input_ids,
+            attention_mask,
+            torch.tensor(int(self.labels[index]), dtype=torch.long),
+        )
+
 
 def set_random_seed(seed: int) -> None:
     random.seed(seed)
@@ -90,25 +111,72 @@ def _iid_partition(
     ]
 
 
-def _dirichlet_partition_equal_size(
+def _equal_client_capacities(
+    total_samples: int,
+    num_clients: int,
+) -> np.ndarray:
+    per_client = total_samples // num_clients
+    if per_client < 1:
+        raise ValueError(
+            f"Only {total_samples} client samples for {num_clients} clients."
+        )
+    return np.full(num_clients, per_client, dtype=np.int64)
+
+
+def _legacy_client_capacities(
+    total_samples: int,
+    num_clients: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Reproduce the project's old clients_rand() sample-count rule."""
+    if num_clients == 1:
+        return np.asarray([total_samples], dtype=np.int64)
+
+    random_weights = rng.integers(10, 100, size=num_clients - 1)
+    denominator = int(random_weights.sum()) + 50
+    capacities = (
+        random_weights.astype(np.float64) / denominator * total_samples
+    ).astype(np.int64)
+    last_client_count = total_samples - int(capacities.sum())
+    capacities = np.append(capacities, last_client_count).astype(np.int64)
+
+    if np.any(capacities <= 0):
+        raise ValueError(
+            "The legacy client-imbalance rule produced an empty client. "
+            "Increase the training-set size or reduce num_clients."
+        )
+    return capacities
+
+
+def _dirichlet_partition_with_capacities(
     indices: np.ndarray,
     targets: np.ndarray,
     num_clients: int,
     num_classes: int,
     alpha: float,
+    capacities: np.ndarray,
     rng: np.random.Generator,
 ) -> List[List[int]]:
-    """Dirichlet label skew with exactly equal client sample counts."""
+    """Dirichlet label skew while respecting requested client sample counts."""
     if alpha <= 0:
         raise ValueError("dirichlet_alpha must be greater than zero.")
+    capacities = np.asarray(capacities, dtype=np.int64)
+    if capacities.shape != (num_clients,) or np.any(capacities <= 0):
+        raise ValueError("capacities must contain one positive size per client.")
 
-    shuffled = indices.copy()
+    total_capacity = int(capacities.sum())
+    if total_capacity > len(indices):
+        raise ValueError(
+            f"Client capacities require {total_capacity} samples, "
+            f"but only {len(indices)} are available."
+        )
+
+    shuffled = np.asarray(indices, dtype=np.int64).copy()
     rng.shuffle(shuffled)
-    per_client = len(shuffled) // num_clients
-    usable = shuffled[: per_client * num_clients]
+    usable = shuffled[:total_capacity]
 
     client_indices: List[List[int]] = [[] for _ in range(num_clients)]
-    remaining_capacity = np.full(num_clients, per_client, dtype=np.int64)
+    remaining_capacity = capacities.copy()
 
     for class_id in range(num_classes):
         class_indices = usable[targets[usable] == class_id].copy()
@@ -127,13 +195,14 @@ def _dirichlet_partition_equal_size(
 
         overflow: List[int] = []
         for sample_idx, client_id in zip(class_indices, proposed_clients):
+            client_id = int(client_id)
             if remaining_capacity[client_id] > 0:
-                client_indices[int(client_id)].append(int(sample_idx))
+                client_indices[client_id].append(int(sample_idx))
                 remaining_capacity[client_id] -= 1
             else:
                 overflow.append(int(sample_idx))
 
-        # Reassign only overflow samples, preserving exact client capacities.
+        # Reassign overflow samples only to clients with remaining capacity.
         for sample_idx in overflow:
             available = remaining_capacity > 0
             probabilities = proportions * available
@@ -141,16 +210,124 @@ def _dirichlet_partition_equal_size(
                 probabilities = available.astype(np.float64)
             probabilities = probabilities / probabilities.sum()
             client_id = int(rng.choice(num_clients, p=probabilities))
-            client_indices[client_id].append(sample_idx)
+            client_indices[client_id].append(int(sample_idx))
             remaining_capacity[client_id] -= 1
 
     if np.any(remaining_capacity != 0):
         raise RuntimeError(
-            "Dirichlet partition failed to fill equal client capacities: "
+            "Dirichlet partition failed to fill requested client capacities: "
             f"{remaining_capacity.tolist()}"
         )
-
     return client_indices
+
+
+def _dirichlet_partition_equal_size(
+    indices: np.ndarray,
+    targets: np.ndarray,
+    num_clients: int,
+    num_classes: int,
+    alpha: float,
+    rng: np.random.Generator,
+) -> List[List[int]]:
+    """Backward-compatible equal-size Dirichlet partition."""
+    capacities = _equal_client_capacities(len(indices), num_clients)
+    return _dirichlet_partition_with_capacities(
+        indices=indices,
+        targets=targets,
+        num_clients=num_clients,
+        num_classes=num_classes,
+        alpha=alpha,
+        capacities=capacities,
+        rng=rng,
+    )
+
+
+def _global_long_tail_indices(
+    indices: np.ndarray,
+    targets: np.ndarray,
+    metadata_size: int,
+    num_classes: int,
+    imbalanced_factor: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Apply the original CNN long-tail rule to the client-training pool."""
+    if imbalanced_factor <= 1.0:
+        raise ValueError("imbalanced_factor must be greater than 1.0.")
+    if num_classes <= 1:
+        return np.asarray(indices, dtype=np.int64)
+
+    # Match dataSplit_LN_new.py: reserve balanced metadata first, then
+    # compute the per-class head count from the remaining training pool.
+    sample_num = int((len(targets) - metadata_size) / num_classes)
+    requested_counts = [
+        int(
+            sample_num
+            / (imbalanced_factor ** (class_index / (num_classes - 1)))
+        )
+        for class_index in range(num_classes)
+    ]
+    # The original implementation shuffles the class-count list so that
+    # the identity of head/tail classes is randomized.
+    rng.shuffle(requested_counts)
+
+    selected: List[int] = []
+    actual_counts = []
+    for class_id in range(num_classes):
+        class_indices = np.asarray(indices, dtype=np.int64)
+        class_indices = class_indices[targets[class_indices] == class_id].copy()
+        rng.shuffle(class_indices)
+        chosen = class_indices[:requested_counts[class_id]]
+        selected.extend(chosen.tolist())
+        actual_counts.append(len(chosen))
+
+    rng.shuffle(selected)
+    print(
+        "Global long-tail class counts:",
+        actual_counts,
+        "| requested:",
+        requested_counts,
+        "| factor:",
+        imbalanced_factor,
+        flush=True,
+    )
+    if not selected:
+        raise ValueError("Global long-tail sampling produced an empty client pool.")
+    return np.asarray(selected, dtype=np.int64)
+
+
+def _apply_client_random_label_noise(
+    original_labels: np.ndarray,
+    num_classes: int,
+    rng: np.random.Generator,
+):
+    """Match the old CNN rule: each client independently gets U(0, 1) noise."""
+    clean_labels = np.asarray(original_labels, dtype=np.int64)
+    noisy_labels = clean_labels.copy()
+    noise_rate = float(rng.uniform(0.0, 1.0))
+    num_selected = int(noise_rate * len(noisy_labels))
+
+    if num_selected > 0:
+        selected_positions = rng.choice(
+            len(noisy_labels),
+            size=num_selected,
+            replace=False,
+        )
+        replacement_labels = rng.integers(
+            0,
+            num_classes,
+            size=num_selected,
+        )
+        changed_count = int(
+            np.count_nonzero(
+                replacement_labels != noisy_labels[selected_positions]
+            )
+        )
+        noisy_labels[selected_positions] = replacement_labels
+    else:
+        changed_count = 0
+
+    actual_noise_rate = changed_count / max(len(noisy_labels), 1)
+    return noisy_labels, noise_rate, actual_noise_rate
 
 
 def get_text_data_loaders(
@@ -161,8 +338,10 @@ def get_text_data_loaders(
     metadata_size: int = 1000,
     max_length: int = 128,
     tokenizer_name: str = "bert-base-uncased",
-    use_dirichlet: bool = False,
+    use_dirichlet: bool = True,
     dirichlet_alpha: float = 0.1,
+    data_scenario: str = "none",
+    imbalanced_factor: float = 2.581,
     seed: int = 649,
     num_workers: int = 0,
     cache_dir: str | None = None,
@@ -179,6 +358,24 @@ def get_text_data_loaders(
         raise ValueError("Batch sizes must be at least 1.")
     if max_length < 4:
         raise ValueError("max_length must be at least 4.")
+    valid_scenarios = {
+        "none",
+        "global_long_tail",
+        "client_imbalance",
+        "label_noise",
+    }
+    if data_scenario not in valid_scenarios:
+        raise ValueError(
+            f"Unsupported data_scenario {data_scenario!r}; "
+            f"choose from {sorted(valid_scenarios)}."
+        )
+    if data_scenario != "none" and not use_dirichlet:
+        raise ValueError(
+            "The three requested text scenarios require Dirichlet partitioning. "
+            "Use --use_dirichlet true --dirichlet_alpha 0.1."
+        )
+    if data_scenario == "global_long_tail" and imbalanced_factor <= 1.0:
+        raise ValueError("imbalanced_factor must be greater than 1.0.")
 
     try:
         from datasets import load_dataset
@@ -276,18 +473,42 @@ def get_text_data_loaders(
     metadata_mask[metadata_indices] = False
     remaining_indices = np.flatnonzero(metadata_mask).astype(np.int64)
 
-    if use_dirichlet:
-        client_indices = _dirichlet_partition_equal_size(
+    partition_indices = remaining_indices
+    if data_scenario == "global_long_tail":
+        partition_indices = _global_long_tail_indices(
             indices=remaining_indices,
+            targets=targets,
+            metadata_size=metadata_size,
+            num_classes=num_classes,
+            imbalanced_factor=imbalanced_factor,
+            rng=rng,
+        )
+
+    if data_scenario == "client_imbalance":
+        client_capacities = _legacy_client_capacities(
+            total_samples=len(partition_indices),
+            num_clients=num_clients,
+            rng=rng,
+        )
+    else:
+        client_capacities = _equal_client_capacities(
+            total_samples=len(partition_indices),
+            num_clients=num_clients,
+        )
+
+    if use_dirichlet:
+        client_indices = _dirichlet_partition_with_capacities(
+            indices=partition_indices,
             targets=targets,
             num_clients=num_clients,
             num_classes=num_classes,
             alpha=dirichlet_alpha,
+            capacities=client_capacities,
             rng=rng,
         )
     else:
         client_indices = _iid_partition(
-            indices=remaining_indices,
+            indices=partition_indices,
             num_clients=num_clients,
             rng=rng,
         )
@@ -297,14 +518,34 @@ def get_text_data_loaders(
         "pin_memory": torch.cuda.is_available(),
     }
 
+    client_datasets = []
+    client_noise_summary = []
+    for client_id, indices in enumerate(client_indices):
+        if data_scenario == "label_noise":
+            noisy_labels, target_noise_rate, actual_noise_rate = (
+                _apply_client_random_label_noise(
+                    original_labels=targets[indices],
+                    num_classes=num_classes,
+                    rng=rng,
+                )
+            )
+            client_datasets.append(
+                LabelOverrideSubset(train_dataset, indices, noisy_labels)
+            )
+            client_noise_summary.append(
+                (client_id, target_noise_rate, actual_noise_rate)
+            )
+        else:
+            client_datasets.append(Subset(train_dataset, indices))
+
     client_loaders = [
         DataLoader(
-            Subset(train_dataset, indices),
+            client_dataset,
             batch_size=fl_batch_size,
             shuffle=True,
             **loader_kwargs,
         )
-        for indices in client_indices
+        for client_dataset in client_datasets
     ]
 
     metadata_loader = DataLoader(
@@ -322,14 +563,35 @@ def get_text_data_loaders(
     )
 
     client_sizes = [len(indices) for indices in client_indices]
+    used_indices = (
+        np.concatenate([np.asarray(x, dtype=np.int64) for x in client_indices])
+        if client_indices
+        else np.asarray([], dtype=np.int64)
+    )
+    global_class_counts = np.bincount(
+        targets[used_indices], minlength=num_classes
+    ).tolist()
     print(
         f"{dataset} split | "
+        f"scenario={data_scenario} | "
         f"train={len(train_dataset)} | "
-        f"metadata={len(metadata_indices)} | "
+        f"metadata={len(metadata_indices)} (balanced and clean) | "
         f"clients={num_clients} | "
-        f"client_samples={client_sizes[0]} each | "
-        f"partition={'Dirichlet' if use_dirichlet else 'IID'}"
+        f"client_samples_min={min(client_sizes)} | "
+        f"client_samples_max={max(client_sizes)} | "
+        f"client_samples_total={sum(client_sizes)} | "
+        f"global_client_class_counts={global_class_counts} | "
+        f"partition={'Dirichlet(alpha=' + str(dirichlet_alpha) + ')' if use_dirichlet else 'IID'}",
+        flush=True,
     )
+    if client_noise_summary:
+        for client_id, target_rate, actual_rate in client_noise_summary:
+            print(
+                f"Client {client_id + 1} label noise | "
+                f"target_rate={target_rate:.4f} | "
+                f"actual_changed_rate={actual_rate:.4f}",
+                flush=True,
+            )
 
     return client_loaders, test_loader, metadata_loader, tokenizer
 
