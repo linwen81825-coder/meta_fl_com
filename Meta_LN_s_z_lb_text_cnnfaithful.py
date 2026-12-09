@@ -139,7 +139,7 @@ def parse_args():
     parser.add_argument("--dirichlet_alpha", type=float, default=0.1)
     parser.add_argument(
         "--data_scenario",
-        choices=("none", "global_long_tail", "client_imbalance", "label_noise"),
+        choices=("none", "global_long_tail", "client_imbalance", "label_noise", "client_imbalance_label_noise"),
         default="none",
     )
     parser.add_argument("--imbalanced_factor", type=float, default=2.581)
