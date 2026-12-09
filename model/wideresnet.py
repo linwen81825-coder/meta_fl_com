@@ -7,8 +7,8 @@ import torch.nn.init as init
 
 
 def to_var(x, requires_grad=True):
-    if torch.cuda.is_available():
-        x = x.cuda()
+    # Preserve the caller's device. Device placement is managed by the owning
+    # nn.Module via model.to(device), rather than forcing CUDA at construction.
     return Variable(x, requires_grad=requires_grad)
 
 
