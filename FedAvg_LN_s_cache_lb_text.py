@@ -6,7 +6,6 @@ import argparse
 import math
 import os
 import random
-import re
 from datetime import datetime
 
 import numpy as np
@@ -14,7 +13,7 @@ import torch
 import torch.nn as nn
 
 from dataset.dataSplit_text import DATASET_NUM_CLASSES, get_text_data_loaders
-from model.switch_transformer import Top2MoETransformer
+from model.transformer_moe_head import MetaTransformerMoEHeadClassifier
 
 
 EXPERT_PATTERN = re.compile(r"^layers\.(\d+)\.moe\.experts\.(\d+)\.")
@@ -40,7 +39,7 @@ def set_seed(seed: int):
 
 
 def build_model(args, vocab_size: int):
-    return Top2MoETransformer(
+    return MetaTransformerMoEHeadClassifier(
         vocab_size=vocab_size,
         num_classes=DATASET_NUM_CLASSES[args.dataset],
         max_length=args.max_length,
@@ -50,15 +49,9 @@ def build_model(args, vocab_size: int):
         num_layers=args.num_layers,
         num_experts=4,
         top_k=2,
+        expert_hidden_dim=args.expert_hidden_dim,
         dropout=args.dropout,
     )
-
-
-def expert_location(param_name: str):
-    match = EXPERT_PATTERN.match(param_name)
-    if match is None:
-        return None
-    return int(match.group(1)), int(match.group(2))
 
 
 def make_optimizer_params_leaf(model):
@@ -110,13 +103,13 @@ def local_train(
         for param_name, param in model.named_params(model):
             if param.grad is None:
                 continue
-            location = expert_location(param_name)
-            if location is None:
+            if not param_name.startswith("fc.experts."):
                 continue
 
-            layer_id, expert_id = location
-            routed_count = model.last_expert_counts[layer_id][expert_id]
-            valid_count = float(model.last_valid_token_counts[layer_id])
+            expert_id = int(param_name.split(".")[2])
+            selected = model.fc.last_selected_experts
+            routed_count = (selected == expert_id).sum().to(param.grad.dtype)
+            valid_count = float(input_ids.size(0))
             if routed_count.item() > 0:
                 param.grad.mul_(valid_count / routed_count)
             else:
@@ -176,7 +169,7 @@ def parse_args():
     parser.add_argument("--dirichlet_alpha", type=float, default=0.1)
     parser.add_argument(
         "--data_scenario",
-        choices=("none", "global_long_tail", "client_imbalance", "label_noise"),
+        choices=("none", "global_long_tail", "client_imbalance", "label_noise", "client_imbalance_label_noise"),
         default="none",
     )
     parser.add_argument("--imbalanced_factor", type=float, default=2.581)
@@ -184,6 +177,7 @@ def parse_args():
     parser.add_argument("--hidden_dim", type=int, default=128)
     parser.add_argument("--num_heads", type=int, default=4)
     parser.add_argument("--ffn_dim", type=int, default=256)
+    parser.add_argument("--expert_hidden_dim", type=int, default=128)
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--local_batches", type=int, default=1)
     parser.add_argument("--lr", type=float, default=0.01)
@@ -263,7 +257,8 @@ def main():
         f"ffn_dim={args.ffn_dim}",
         "num_experts=4",
         "top_k=2",
-        "routing=token_level_top2",
+        "model=transformer_dense_encoder_single_sample_level_top2_moe_head",
+        "routing=sample_level_top2_on_cls_representation",
         "aggregation=equal_client_fedavg",
         f"load_balance_coef={args.load_balance_coef}",
         f"lr={args.lr}",
