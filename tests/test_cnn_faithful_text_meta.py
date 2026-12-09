@@ -79,8 +79,15 @@ def test_cnn_faithful_transformer_keeps_meta_gradient_path():
             client_weights = weights[:, expert_id]
         else:
             client_weights = torch.full((3,), 1.0 / 3.0)
-        # Three identical client pseudo-gradients suffice to check graph flow.
-        aggregated.append(normalized[index] * client_weights.mean())
+        # Use client-dependent gradients so the meta loss has a nonzero
+        # derivative with respect to the normalized client weights.
+        client_gradients = torch.stack(
+            [normalized[index], normalized[index] * 1.7, normalized[index] * 0.4],
+            dim=0,
+        )
+        aggregated.append(
+            (client_gradients * client_weights.view(3, *([1] * normalized[index].dim()))).sum(dim=0)
+        )
 
     pseudo.update_params(lr_inner=0.01, source_params=aggregated)
     meta_logits = pseudo(input_ids, attention_mask)
