@@ -151,7 +151,7 @@ def parse_args():
     parser.add_argument("--top_k", type=int, default=2)
     parser.add_argument("--expert_hidden_dim", type=int, default=128)
     parser.add_argument("--dropout", type=float, default=0.1)
-    parser.add_argument("--local_batches", type=int, default=1)
+    parser.add_argument("--local_batches", type=int, default=1, help="Must be 1 to match the original CNN Meta-FL client update.")
     parser.add_argument("--lr", type=float, default=0.025)
     parser.add_argument("--min_lr", type=float, default=0.001)
     parser.add_argument("--load_balance_coef", type=float, default=0.0)
@@ -172,6 +172,8 @@ def main():
         )
     if args.num_clients < 1 or args.num_rounds < 1:
         raise ValueError("num_clients and num_rounds must be positive.")
+    if args.local_batches != 1:
+        raise ValueError("CNN-faithful Meta-FL uses exactly one client batch per round; set --local_batches 1.")
     if args.data_scenario != "none" and not args.use_dirichlet:
         raise ValueError(
             "The three requested scenarios require --use_dirichlet true "
@@ -234,6 +236,7 @@ def main():
         f"num_clients={args.num_clients}",
         f"num_rounds={args.num_rounds}",
         f"batch_size={args.batch_size}",
+        "local_batches=1",
         f"meta_batch_size={args.meta_batch_size}",
         f"meta_hidden_size={args.meta_hidden_size}",
         f"meta_lr={args.meta_lr}",
