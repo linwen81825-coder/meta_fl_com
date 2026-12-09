@@ -21,6 +21,15 @@ DATASET_NUM_CLASSES = {
     "yelp_review_full": 5,
 }
 
+CLIENT_IMBALANCE_SCENARIOS = {
+    "client_imbalance",
+    "client_imbalance_label_noise",
+}
+CLIENT_LABEL_NOISE_SCENARIOS = {
+    "label_noise",
+    "client_imbalance_label_noise",
+}
+
 
 class EncodedHFDataset(Dataset):
     """Small adapter exposing Hugging Face rows as (input_ids, mask, label)."""
@@ -363,6 +372,7 @@ def get_text_data_loaders(
         "global_long_tail",
         "client_imbalance",
         "label_noise",
+        "client_imbalance_label_noise",
     }
     if data_scenario not in valid_scenarios:
         raise ValueError(
@@ -371,7 +381,7 @@ def get_text_data_loaders(
         )
     if data_scenario != "none" and not use_dirichlet:
         raise ValueError(
-            "The three requested text scenarios require Dirichlet partitioning. "
+            "The requested text scenarios require Dirichlet partitioning. "
             "Use --use_dirichlet true --dirichlet_alpha 0.1."
         )
     if data_scenario == "global_long_tail" and imbalanced_factor <= 1.0:
@@ -484,7 +494,7 @@ def get_text_data_loaders(
             rng=rng,
         )
 
-    if data_scenario == "client_imbalance":
+    if data_scenario in CLIENT_IMBALANCE_SCENARIOS:
         client_capacities = _legacy_client_capacities(
             total_samples=len(partition_indices),
             num_clients=num_clients,
@@ -521,7 +531,7 @@ def get_text_data_loaders(
     client_datasets = []
     client_noise_summary = []
     for client_id, indices in enumerate(client_indices):
-        if data_scenario == "label_noise":
+        if data_scenario in CLIENT_LABEL_NOISE_SCENARIOS:
             noisy_labels, target_noise_rate, actual_noise_rate = (
                 _apply_client_random_label_noise(
                     original_labels=targets[indices],
