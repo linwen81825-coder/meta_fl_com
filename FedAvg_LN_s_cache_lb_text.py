@@ -16,7 +16,6 @@ from dataset.dataSplit_text import DATASET_NUM_CLASSES, get_text_data_loaders
 from model.transformer_moe_head import MetaTransformerMoEHeadClassifier
 
 
-EXPERT_PATTERN = re.compile(r"^layers\.(\d+)\.moe\.experts\.(\d+)\.")
 
 
 def parse_bool(value):
