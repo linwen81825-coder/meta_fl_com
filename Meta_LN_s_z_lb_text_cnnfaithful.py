@@ -372,7 +372,7 @@ def main():
         test_loss, test_accuracy = evaluate(
             global_model, test_loader, criterion, device
         )
-        average_client_loss = float(np.mean(client_losses))
+        average_client_loss = float(client_losses_tensor.mean().item())
         best_accuracy = max(best_accuracy, test_accuracy)
 
         message = (
