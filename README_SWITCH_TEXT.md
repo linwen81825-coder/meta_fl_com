@@ -37,7 +37,7 @@ Both use the same code and architecture; only `--initialization` changes.
 - `pretrained`: loads pretrained Switch encoder weights.
 - `scratch`: initializes the same Switch encoder architecture from scratch.
 
-The example checkpoint `google/switch-small-8` has eight experts, while the original experiment fixes four. The implementation keeps the first four expert parameter sets and initializes the four-way router afresh because its output dimension changes from 8 to 4. This is explicit and logged in the model-loading warnings; it is not a fully pretrained router.
+The example checkpoint `google/switch-base-8` has eight experts, while the original experiment fixes four. The implementation keeps the first four expert parameter sets and initializes the four-way router afresh because its output dimension changes from 8 to 4. This is explicit and logged in the model-loading warnings; it is not a fully pretrained router.
 
 ## Install
 
@@ -58,7 +58,7 @@ Pretrained:
 ```bash
 CUDA_VISIBLE_DEVICES=0 python Meta_LN_s_z_lb_text_switch.py \
   --dataset yelp_review_full --initialization pretrained \
-  --model_name google/switch-small-8 --device cuda:0 \
+  --model_name google/switch-base-8 --device cuda:0 \
   --num_clients 100 --num_rounds 1000 \
   --batch_size 64 --meta_batch_size 128 --metadata_size 1000 \
   --max_length 128 --num_experts 4 --top_k 2 --local_batches 1 \
@@ -72,7 +72,7 @@ From scratch:
 ```bash
 CUDA_VISIBLE_DEVICES=0 python Meta_LN_s_z_lb_text_switch.py \
   --dataset yelp_review_full --initialization scratch \
-  --model_name google/switch-small-8 --device cuda:0 \
+  --model_name google/switch-base-8 --device cuda:0 \
   --num_clients 100 --num_rounds 1000 \
   --batch_size 64 --meta_batch_size 128 --metadata_size 1000 \
   --max_length 128 --num_experts 4 --top_k 2 --local_batches 1 \
