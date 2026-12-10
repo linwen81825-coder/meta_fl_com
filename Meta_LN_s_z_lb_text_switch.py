@@ -325,6 +325,7 @@ def main():
             batch_size=args.batch_size,
             learning_rate=current_lr,
             gradient_chunk_size=args.gradient_chunk_size,
+            log_progress=True,
         )
         del client_grads_cpu
         print(
