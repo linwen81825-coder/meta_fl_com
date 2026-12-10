@@ -18,6 +18,7 @@ from transformers import AutoTokenizer
 from dataset.dataSplit_text_switch import get_text_data_loaders
 from model.model import MLP
 from model.switch_transformer_top2 import SwitchTop2TextClassifier
+from model.chunked_meta_aggregation import aggregate_client_gradients_cpu
 
 
 def set_seed(seed):
@@ -44,6 +45,16 @@ def get_expert_location(name):
     expert_id = int(tail.split(".", 1)[0])
     layer_id = int(name.split(".block.", 1)[1].split(".", 1)[0])
     return layer_id, expert_id
+
+
+def get_available_host_ram_gib():
+    try:
+        available_bytes = (
+            os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        )
+        return available_bytes / (1024 ** 3)
+    except (AttributeError, OSError, ValueError, KeyError):
+        return None
 
 
 def evaluate(model, loader, criterion, device):
@@ -76,6 +87,10 @@ def main():
     parser.add_argument("--num_experts", type=int, default=4)
     parser.add_argument("--top_k", type=int, default=2)
     parser.add_argument("--local_batches", type=int, default=1)
+    parser.add_argument(
+        "--gradient_chunk_size", type=int, default=10,
+        help="Number of client gradients kept on GPU before offloading the chunk to CPU.",
+    )
     parser.add_argument("--lr", type=float, default=0.025)
     parser.add_argument("--min_lr", type=float, default=0.001)
     parser.add_argument("--meta_lr", type=float, default=1e-4)
@@ -92,6 +107,8 @@ def main():
         raise ValueError("This faithful migration fixes top_k=2 and num_experts=4.")
     if args.local_batches != 1:
         raise ValueError("The original algorithm uses exactly one client batch per round.")
+    if args.gradient_chunk_size <= 0:
+        raise ValueError("--gradient_chunk_size must be a positive integer.")
 
     set_seed(args.seed)
     device = torch.device(args.device if args.device.startswith("cuda") and torch.cuda.is_available() else "cpu")
@@ -123,6 +140,17 @@ def main():
     meta_net = MLP(input_size=2, hidden_size=500, num_layers=1, output_size=1).to(device)
     meta_optimizer = torch.optim.Adam(meta_net.parameters(), lr=args.meta_lr, weight_decay=0.0)
     fedavg_weight = torch.full((args.num_clients,), 1.0 / args.num_clients, device=device)
+    parameter_bytes = sum(
+        parameter.numel() * parameter.element_size()
+        for parameter in model.parameters()
+    )
+    estimated_cpu_gradient_gib = (
+        parameter_bytes * args.num_clients / (1024 ** 3)
+    )
+    estimated_gpu_chunk_gradient_gib = (
+        parameter_bytes * min(args.gradient_chunk_size, args.num_clients) / (1024 ** 3)
+    )
+    available_host_ram_gib = get_available_host_ram_gib()
 
     # Confirm expert parameters are actually included in the trainable model.
     expert_groups = model.named_expert_parameter_groups()
@@ -153,6 +181,18 @@ def main():
         f"num_heads={model_config.num_heads}"
     )
     print(f"num_experts={args.num_experts}; top_k={args.top_k}; sparse_layers={num_sparse_layers}")
+    print(f"gradient_storage=GPU_chunks_then_CPU_offload; gradient_chunk_size={args.gradient_chunk_size}")
+    print(f"estimated_gradient_GPU_chunk_gib={estimated_gpu_chunk_gradient_gib:.2f}")
+    print(f"estimated_all_client_gradient_CPU_gib={estimated_cpu_gradient_gib:.2f}")
+    if available_host_ram_gib is not None:
+        print(f"available_host_ram_before_training_gib={available_host_ram_gib:.2f}")
+        if estimated_cpu_gradient_gib > available_host_ram_gib * 0.8:
+            print(
+                "WARNING: Estimated CPU gradient storage exceeds 80% of currently "
+                "available host RAM. Reduce --num_clients or use a lower-memory "
+                "gradient recomputation strategy before a long run.",
+                flush=True,
+            )
     print("meta_input=round_zscore_client_ce,layer_expert_valid_token_frequency")
     print("expert_aggregation=original_meta_mlp_per_layer_expert")
     print("nonexpert_aggregation=original_equal_client_fedavg")
@@ -172,41 +212,71 @@ def main():
         client_losses = []
         client_freqs = []
         client_sample_counts = []
-        client_grads = []
+        client_grads_cpu = []
 
-        # Every client starts from the same current global model. As in the
-        # source implementation, clients compute pseudo-gradients only;
-        # there is no local optimizer.step().
-        for client_id, loader in enumerate(client_loaders):
-            batch = next(iter(loader))
-            input_ids, mask, labels = move_batch(batch, device)
-            model.zero_grad(set_to_none=True)
-            logits = model(input_ids, mask)
-            ce_loss = criterion(logits, labels)
-            grads = torch.autograd.grad(
-                ce_loss, base_params, create_graph=False, retain_graph=False,
-                allow_unused=True
+        # Every client starts from the same current global model. Compute
+        # exactly the same one-batch pseudo-gradient, but retain only one
+        # configured chunk on GPU. Once a chunk is complete, move its detached
+        # gradients to CPU before processing the next chunk. No local optimizer
+        # step is introduced.
+        for chunk_start in range(0, args.num_clients, args.gradient_chunk_size):
+            chunk_end = min(
+                chunk_start + args.gradient_chunk_size, args.num_clients
             )
-            grads = tuple(
-                torch.zeros_like(param) if grad is None else grad.detach()
-                for param, grad in zip(base_params, grads)
+            chunk_grads_gpu = []
+
+            for client_id in range(chunk_start, chunk_end):
+                loader = client_loaders[client_id]
+                batch = next(iter(loader))
+                input_ids, mask, labels = move_batch(batch, device)
+                model.zero_grad(set_to_none=True)
+                logits = model(input_ids, mask)
+                ce_loss = criterion(logits, labels)
+                grads = torch.autograd.grad(
+                    ce_loss, base_params, create_graph=False, retain_graph=False,
+                    allow_unused=True
+                )
+                grads = tuple(
+                    torch.zeros_like(param) if grad is None else grad.detach()
+                    for param, grad in zip(base_params, grads)
+                )
+                layer_freqs, _ = model.expert_statistics()
+                # [sparse_layers, experts]
+                freq_tensor = torch.stack(layer_freqs, dim=0).detach()
+                layer_counts = []
+                for _, sparse_mlp in model.sparse_layers:
+                    selected = sparse_mlp.last_selected_experts
+                    valid_mask = mask.bool()
+                    counts = []
+                    for expert_id in range(args.num_experts):
+                        routed = (selected == expert_id).any(dim=-1) & valid_mask
+                        counts.append(routed.any(dim=1).sum())
+                    layer_counts.append(
+                        torch.stack(counts).to(device=device, dtype=torch.float32)
+                    )
+                client_losses.append(ce_loss.detach())
+                client_freqs.append(freq_tensor)
+                client_sample_counts.append(torch.stack(layer_counts))
+                chunk_grads_gpu.append(grads)
+                del grads, logits, ce_loss
+
+            # Keep at most gradient_chunk_size full-model gradients on GPU.
+            # The CPU copies remain ordinary detached tensors; their later
+            # multiplication by CPU-copied MetaNet weights remains differentiable.
+            chunk_grads_cpu = [
+                tuple(grad.to(device="cpu") for grad in client_gradient)
+                for client_gradient in chunk_grads_gpu
+            ]
+            client_grads_cpu.extend(chunk_grads_cpu)
+            del chunk_grads_cpu, chunk_grads_gpu
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            print(
+                f"Round {round_idx + 1} | client gradients offloaded "
+                f"{chunk_end}/{args.num_clients} "
+                f"(chunk_size={chunk_end - chunk_start})",
+                flush=True,
             )
-            layer_freqs, _ = model.expert_statistics()
-            # [sparse_layers, experts]
-            freq_tensor = torch.stack(layer_freqs, dim=0).detach()
-            layer_counts = []
-            for _, sparse_mlp in model.sparse_layers:
-                selected = sparse_mlp.last_selected_experts
-                valid_mask = mask.bool()
-                counts = []
-                for expert_id in range(args.num_experts):
-                    routed = (selected == expert_id).any(dim=-1) & valid_mask
-                    counts.append(routed.any(dim=1).sum())
-                layer_counts.append(torch.stack(counts).to(device=device, dtype=torch.float32))
-            client_losses.append(ce_loss.detach())
-            client_freqs.append(freq_tensor)
-            client_sample_counts.append(torch.stack(layer_counts))
-            client_grads.append(grads)
 
         losses = torch.stack(client_losses).view(-1, 1)
         frequencies = torch.stack(client_freqs)  # [K, sparse_layers, E]
@@ -225,31 +295,26 @@ def main():
         )
         expert_weights = raw_weights / raw_weights.sum(dim=0, keepdim=True).clamp_min(1e-12)
 
-        # Keep layer index -> actual encoder block index explicit.
+        # Keep layer index -> actual encoder block index explicit. The helper
+        # aggregates CPU-offloaded gradients in chunks while preserving the
+        # autograd path from Meta Loss through expert_weights to the MetaNet.
         sparse_block_ids = [layer_id for layer_id, _ in model.sparse_layers]
-        aggregated = {}
-        for name, param in named_params.items():
-            location = get_expert_location(name)
-            if location is None:
-                weight_vec = fedavg_weight
-            else:
-                layer_id, expert_id = location
-                sparse_index = sparse_block_ids.index(layer_id)
-                weight_vec = expert_weights[:, sparse_index, expert_id]
-
-            grad_sum = torch.zeros_like(param)
-            for client_id in range(args.num_clients):
-                grad = client_grads[client_id][param_names.index(name)]
-                if location is not None:
-                    layer_id, expert_id = location
-                    sparse_index = sparse_block_ids.index(layer_id)
-                    n_samples = sample_counts[client_id, sparse_index, expert_id]
-                    if n_samples.item() > 0:
-                        grad = grad * (args.batch_size / n_samples)
-                    else:
-                        grad = torch.zeros_like(grad)
-                grad_sum = grad_sum + weight_vec[client_id] * grad
-            aggregated[name] = param - current_lr * grad_sum
+        expert_locations = {
+            name: get_expert_location(name) for name in param_names
+        }
+        aggregated = aggregate_client_gradients_cpu(
+            named_params=named_params,
+            client_grads_cpu=client_grads_cpu,
+            sample_counts_cpu=sample_counts,
+            expert_weights=expert_weights,
+            fedavg_weight=fedavg_weight,
+            expert_locations=expert_locations,
+            sparse_block_ids=sparse_block_ids,
+            batch_size=args.batch_size,
+            learning_rate=current_lr,
+            gradient_chunk_size=args.gradient_chunk_size,
+        )
+        del client_grads_cpu
 
         # Meta update on a clean metadata mini-batch, exactly once per round.
         try:
