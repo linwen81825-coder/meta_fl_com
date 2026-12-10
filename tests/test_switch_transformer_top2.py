@@ -1,0 +1,42 @@
+import torch
+from transformers import SwitchTransformersConfig
+from transformers.models.switch_transformers.modeling_switch_transformers import SwitchTransformersSparseMLP
+
+from model.switch_transformer_top2 import _top2_sparse_forward
+
+
+def test_switch_sparse_mlp_top2_routes_and_backpropagates():
+    config = SwitchTransformersConfig(
+        vocab_size=64,
+        d_model=16,
+        d_kv=4,
+        d_ff=32,
+        num_heads=4,
+        num_layers=2,
+        num_decoder_layers=2,
+        num_experts=4,
+        expert_capacity=128,
+        router_bias=False,
+        router_jitter_noise=0.0,
+        router_ignore_padding_tokens=True,
+    )
+    mlp = SwitchTransformersSparseMLP(config)
+    mlp.forward = _top2_sparse_forward.__get__(mlp, type(mlp))
+    mlp._active_attention_mask = torch.tensor(
+        [[1, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.long
+    )
+    hidden = torch.randn(2, 4, 16, requires_grad=True)
+    output = mlp(hidden)
+
+    assert output.shape == hidden.shape
+    assert mlp.last_selected_experts.shape == (2, 4, 2)
+    assert torch.all(mlp.last_activation_frequency >= 0)
+    assert torch.allclose(
+        mlp.last_activation_frequency.sum(),
+        torch.tensor(2.0),
+        atol=1e-5,
+    )
+    output.square().mean().backward()
+    assert hidden.grad is not None
+    assert mlp.experts["expert_0"].wi.weight.grad is not None
+    assert mlp.router.classifier.weight.grad is not None
