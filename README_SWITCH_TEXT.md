@@ -97,6 +97,7 @@ CUDA_VISIBLE_DEVICES=0 python Meta_LN_s_z_lb_text_switch.py \
   --num_clients 100 --num_rounds 1000 \
   --batch_size 64 --meta_batch_size 128 --metadata_size 1000 \
   --max_length 128 --num_experts 4 --top_k 2 --local_batches 1 \
+  --gradient_chunk_size 10 \
   --lr 0.025 --min_lr 0.001 --meta_lr 1e-4 \
   --use_dirichlet true --dirichlet_alpha 0.1 --label_noise true \
   --seed 649 --save_dir ./save_text_switch/yelp_pretrained
@@ -111,6 +112,7 @@ CUDA_VISIBLE_DEVICES=0 python Meta_LN_s_z_lb_text_switch.py \
   --num_clients 100 --num_rounds 1000 \
   --batch_size 64 --meta_batch_size 128 --metadata_size 1000 \
   --max_length 128 --num_experts 4 --top_k 2 --local_batches 1 \
+  --gradient_chunk_size 10 \
   --lr 0.025 --min_lr 0.001 --meta_lr 1e-4 \
   --use_dirichlet true --dirichlet_alpha 0.1 --label_noise true \
   --seed 649 --save_dir ./save_text_switch/yelp_scratch
@@ -151,7 +153,6 @@ CUDA_VISIBLE_DEVICES=0 python FedAvg_LN_s_text_switch.py \\
   --num_clients 100 --num_rounds 1000 \\
   --batch_size 64 --meta_batch_size 128 --metadata_size 1000 \\
   --max_length 128 --num_experts 4 --top_k 2 --local_batches 1 \\
-  --gradient_chunk_size 10 \\
   --lr 0.025 --min_lr 0.001 --momentum 0.2 --weight_decay 0.0005 \\
   --load_balance_coef 0.0 \\
   --use_dirichlet true --dirichlet_alpha 0.1 --label_noise true \\
