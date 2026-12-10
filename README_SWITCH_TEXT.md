@@ -15,6 +15,12 @@ The original image training files are untouched.
 - one clean, class-stratified metadata mini-batch updates MetaNet after the pseudo-model update;
 - the original load-balance coefficient remains 0.0.
 
+## Meta-FL gradient memory
+
+The Meta-FL script accepts `--gradient_chunk_size` (default: `10`). It computes client pseudo-gradients in groups of ten, keeps at most one group of full-model gradients on the GPU, and offloads each completed group to CPU RAM. Once all clients have been processed, the original global MetaNet weights and expert/non-expert aggregation rules are applied. The differentiable expert weights are copied to CPU without detaching their autograd history, so the clean metadata Meta Loss still backpropagates to MetaNet. The aggregation helper is covered by a regression test comparing both aggregated parameters and MetaNet gradients against the original all-client formula.
+
+This reduces GPU gradient storage from `num_clients × model_parameters` to approximately `gradient_chunk_size × model_parameters`. It does **not** eliminate total gradient storage: all client gradients remain in host RAM until Meta Loss backward completes. The script prints estimated GPU chunk storage, estimated total CPU gradient storage, and available host RAM before training. If host RAM is insufficient, reduce the chunk size to lower GPU use (this does not reduce total CPU gradient storage), or use a future recomputation-based implementation; do not assume chunking alone solves a host-RAM shortage.
+
 Only model-interface adaptations are made: text batches, Top-2 token dispatch, valid-token routing statistics, per-sample expert counts for the original expert-gradient normalization, and functional parameter updates for standard Hugging Face parameters.
 
 ## Data partition protocol
@@ -145,6 +151,7 @@ CUDA_VISIBLE_DEVICES=0 python FedAvg_LN_s_text_switch.py \\
   --num_clients 100 --num_rounds 1000 \\
   --batch_size 64 --meta_batch_size 128 --metadata_size 1000 \\
   --max_length 128 --num_experts 4 --top_k 2 --local_batches 1 \\
+  --gradient_chunk_size 10 \\
   --lr 0.025 --min_lr 0.001 --momentum 0.2 --weight_decay 0.0005 \\
   --load_balance_coef 0.0 \\
   --use_dirichlet true --dirichlet_alpha 0.1 --label_noise true \\
