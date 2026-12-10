@@ -19,6 +19,7 @@ def aggregate_client_gradients_cpu(
     batch_size,
     learning_rate,
     gradient_chunk_size=10,
+    log_progress=False,
 ):
     """Aggregate detached client gradients on CPU while preserving MetaNet grads.
 
@@ -38,6 +39,7 @@ def aggregate_client_gradients_cpu(
             correction.
         learning_rate: Current round learning rate.
         gradient_chunk_size: Number of clients accumulated per CPU chunk.
+        log_progress: Print parameter-level aggregation progress when true.
 
     Returns:
         Ordered mapping of parameter names to aggregated tensors on each
@@ -74,6 +76,7 @@ def aggregate_client_gradients_cpu(
     )
 
     aggregated = {}
+    total_parameters = len(named_params)
     for parameter_index, (name, parameter) in enumerate(named_params.items()):
         location = expert_locations.get(name)
         if location is None:
@@ -94,20 +97,38 @@ def aggregate_client_gradients_cpu(
         )
         for chunk_start in range(0, num_clients, gradient_chunk_size):
             chunk_end = min(chunk_start + gradient_chunk_size, num_clients)
-            chunk_sum = torch.zeros_like(grad_sum)
-            for client_id in range(chunk_start, chunk_end):
-                grad = client_grads_cpu[client_id][parameter_index]
-                if grad.device.type != "cpu":
-                    raise ValueError(
-                        "All client gradients must be offloaded to CPU before aggregation."
-                    )
-                if location is not None:
-                    scale = routed_scales[client_id, sparse_index, expert_id]
-                    grad = grad * scale.to(dtype=grad.dtype)
-                chunk_sum = chunk_sum + weight_vector[client_id].to(
-                    dtype=grad.dtype
-                ) * grad
+
+            # Stack only this parameter's current client chunk. This replaces
+            # the inner Python loop over clients with one vectorized contraction
+            # while limiting temporary host RAM to chunk_size * parameter_size.
+            grad_chunk = torch.stack(
+                [
+                    client_grads_cpu[client_id][parameter_index]
+                    for client_id in range(chunk_start, chunk_end)
+                ],
+                dim=0,
+            )
+            if grad_chunk.device.type != "cpu":
+                raise ValueError(
+                    "All client gradients must be offloaded to CPU before aggregation."
+                )
+
+            coefficients = weight_vector[chunk_start:chunk_end].to(
+                dtype=grad_chunk.dtype
+            )
+            if location is not None:
+                scales = routed_scales[
+                    chunk_start:chunk_end, sparse_index, expert_id
+                ].to(dtype=grad_chunk.dtype)
+                coefficients = coefficients * scales
+
+            # Equivalent to sum_i(coefficients[i] * grad_chunk[i]), but
+            # delegated to PyTorch's vectorized tensor contraction kernels.
+            chunk_sum = torch.tensordot(
+                coefficients, grad_chunk, dims=([0], [0])
+            )
             grad_sum = grad_sum + chunk_sum
+            del grad_chunk, chunk_sum, coefficients
 
         # Keep the identity path from aggregated parameters to the round-start
         # model parameters, matching the original functional update expression.
@@ -116,5 +137,14 @@ def aggregate_client_gradients_cpu(
         aggregated[name] = aggregated_cpu.to(
             device=parameter.device, dtype=parameter.dtype
         )
+
+        if log_progress:
+            completed = parameter_index + 1
+            if completed == total_parameters or completed % max(1, total_parameters // 10) == 0:
+                print(
+                    f"CPU gradient aggregation parameters: "
+                    f"{completed}/{total_parameters}",
+                    flush=True,
+                )
 
     return aggregated
