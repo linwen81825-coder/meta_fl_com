@@ -12,8 +12,9 @@ from transformers import AutoConfig, SwitchTransformersEncoderModel
 
 
 # Shared architecture for both initialization modes.
-# Only the encoder depth and number of sparse layers are reduced; hidden size,
-# attention heads, FFN width, vocabulary, expert count, and Top-2 routing stay fixed.
+# Only encoder depth and sparse-layer count are reduced. Checkpoint dimensions
+# (hidden size, heads, FFN width, vocabulary) stay compatible; four experts
+# and Top-2 routing remain the experiment's fixed Meta-FL design.
 TEXT_SWITCH_NUM_LAYERS = 4
 TEXT_SWITCH_NUM_SPARSE_LAYERS = 2
 
