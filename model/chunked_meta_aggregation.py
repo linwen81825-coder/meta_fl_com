@@ -19,7 +19,6 @@ def aggregate_client_gradients_cpu(
     batch_size,
     learning_rate,
     gradient_chunk_size=10,
-    log_progress=False,
 ):
     """Aggregate detached client gradients on CPU while preserving MetaNet grads.
 
@@ -39,7 +38,6 @@ def aggregate_client_gradients_cpu(
             correction.
         learning_rate: Current round learning rate.
         gradient_chunk_size: Number of clients accumulated per CPU chunk.
-        log_progress: Print parameter-level aggregation progress when true.
 
     Returns:
         Ordered mapping of parameter names to aggregated tensors on each
@@ -76,7 +74,6 @@ def aggregate_client_gradients_cpu(
     )
 
     aggregated = {}
-    total_parameters = len(named_params)
     for parameter_index, (name, parameter) in enumerate(named_params.items()):
         location = expert_locations.get(name)
         if location is None:
@@ -138,13 +135,5 @@ def aggregate_client_gradients_cpu(
             device=parameter.device, dtype=parameter.dtype
         )
 
-        if log_progress:
-            completed = parameter_index + 1
-            if completed == total_parameters or completed % max(1, total_parameters // 10) == 0:
-                print(
-                    f"CPU gradient aggregation parameters: "
-                    f"{completed}/{total_parameters}",
-                    flush=True,
-                )
 
     return aggregated
