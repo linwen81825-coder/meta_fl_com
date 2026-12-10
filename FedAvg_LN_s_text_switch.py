@@ -364,6 +364,14 @@ def main():
     print(f"metadata_size={args.metadata_size}; max_length={args.max_length}")
     print(f"use_dirichlet={use_dirichlet}; dirichlet_alpha={args.dirichlet_alpha}")
     print(f"random_per_client_label_noise={use_label_noise}")
+    model_config = model.model_config
+    print(
+        "model_architecture="
+        f"encoder_layers={model_config.num_layers}; "
+        f"sparse_encoder_layers={model_config.num_sparse_encoder_layers}; "
+        f"d_model={model_config.d_model}; d_ff={model_config.d_ff}; "
+        f"num_heads={model_config.num_heads}"
+    )
     print(f"num_experts={args.num_experts}; top_k={args.top_k}; sparse_layers={len(model.sparse_layers)}")
     print("client_optimizer=SGD")
     print(f"momentum={args.momentum}; weight_decay={args.weight_decay}; nesterov={nesterov}")
