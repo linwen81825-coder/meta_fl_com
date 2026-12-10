@@ -163,43 +163,39 @@ def main():
 
     meta_iter = iter(meta_loader)
     best_acc = 0.0
-    print("EXPERIMENT_CONFIG_BEGIN")
-    print(f"dataset={args.dataset}")
-    print(f"initialization={args.initialization}")
-    print(f"checkpoint={args.model_name}")
-    print(f"num_clients={args.num_clients}; clients_per_round={args.num_clients}")
-    print(f"batch_size={args.batch_size}; local_batches={args.local_batches}")
-    print(f"metadata_size={args.metadata_size}; meta_batch_size={args.meta_batch_size}")
-    print(f"use_dirichlet={args.use_dirichlet}; dirichlet_alpha={args.dirichlet_alpha}")
-    print(f"random_per_client_label_noise={args.label_noise}")
-    model_config = model.model_config
     print(
-        "model_architecture="
-        f"encoder_layers={model_config.num_layers}; "
-        f"sparse_encoder_layers={model_config.num_sparse_encoder_layers}; "
-        f"d_model={model_config.d_model}; d_ff={model_config.d_ff}; "
-        f"num_heads={model_config.num_heads}"
+        f"Config | dataset={args.dataset} | init={args.initialization} | "
+        f"clients={args.num_clients} | rounds={args.num_rounds} | "
+        f"batch={args.batch_size} | meta_batch={args.meta_batch_size} | "
+        f"metadata={args.metadata_size} | alpha={args.dirichlet_alpha} | "
+        f"label_noise={args.label_noise} | seed={args.seed} | device={device}",
+        flush=True,
     )
-    print(f"num_experts={args.num_experts}; top_k={args.top_k}; sparse_layers={num_sparse_layers}")
-    print(f"gradient_storage=GPU_chunks_then_CPU_offload; gradient_chunk_size={args.gradient_chunk_size}")
-    print(f"estimated_gradient_GPU_chunk_gib={estimated_gpu_chunk_gradient_gib:.2f}")
-    print(f"estimated_all_client_gradient_CPU_gib={estimated_cpu_gradient_gib:.2f}")
-    if available_host_ram_gib is not None:
-        print(f"available_host_ram_before_training_gib={available_host_ram_gib:.2f}")
-        if estimated_cpu_gradient_gib > available_host_ram_gib * 0.8:
-            print(
-                "WARNING: Estimated CPU gradient storage exceeds 80% of currently "
-                "available host RAM. Reduce --num_clients or use a lower-memory "
-                "gradient recomputation strategy before a long run.",
-                flush=True,
-            )
-    print("meta_input=round_zscore_client_ce,layer_expert_valid_token_frequency")
-    print("expert_aggregation=original_meta_mlp_per_layer_expert")
-    print("nonexpert_aggregation=original_equal_client_fedavg")
-    print("client_update=one_batch_autograd_grad_no_optimizer_step")
-    print("client_loader_seed_rule=seed+1000+(client_id+1)")
-    print("load_balance_coef=0.0 (same as source commit)")
-    print("EXPERIMENT_CONFIG_END", flush=True)
+    print(
+        f"Model | layers={model_config.num_layers} | "
+        f"sparse_layers={num_sparse_layers} | hidden={model_config.d_model} | "
+        f"experts={args.num_experts} | top_k={args.top_k} | "
+        f"gradient_chunk={args.gradient_chunk_size}",
+        flush=True,
+    )
+    host_memory_text = (
+        f"{available_host_ram_gib:.2f} GiB"
+        if available_host_ram_gib is not None else "unavailable"
+    )
+    print(
+        f"Memory estimate | GPU_gradient_chunk={estimated_gpu_chunk_gradient_gib:.2f} GiB | "
+        f"CPU_all_client_gradients={estimated_cpu_gradient_gib:.2f} GiB | "
+        f"host_available={host_memory_text}",
+        flush=True,
+    )
+    if (
+        available_host_ram_gib is not None
+        and estimated_cpu_gradient_gib > available_host_ram_gib * 0.8
+    ):
+        print(
+            "WARNING | Estimated CPU gradient storage exceeds 80% of available host RAM.",
+            flush=True,
+        )
 
     for round_idx in range(args.num_rounds):
         current_lr = args.min_lr + 0.5 * (args.lr - args.min_lr) * (
