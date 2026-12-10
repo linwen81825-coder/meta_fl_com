@@ -65,7 +65,7 @@ class SwitchTop2TextClassifier(nn.Module):
     def __init__(
         self,
         num_classes,
-        model_name="google/switch-small-8",
+        model_name="google/switch-base-8",
         initialization="pretrained",
         num_experts=4,
         dropout=0.1,
