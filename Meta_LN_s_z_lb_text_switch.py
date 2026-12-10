@@ -66,7 +66,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", choices=["yelp_review_full", "ag_news", "dbpedia_14"], default="yelp_review_full")
     parser.add_argument("--initialization", choices=["pretrained", "scratch"], required=True)
-    parser.add_argument("--model_name", default="google/switch-small-8")
+    parser.add_argument("--model_name", default="google/switch-base-8")
     parser.add_argument("--num_clients", type=int, default=100)
     parser.add_argument("--num_rounds", type=int, default=1000)
     parser.add_argument("--batch_size", type=int, default=64)
