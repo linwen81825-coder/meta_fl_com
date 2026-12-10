@@ -45,6 +45,28 @@ The example checkpoint `google/switch-base-8` has eight experts, while the origi
 pip install -r requirements-switch-text.txt
 ```
 
+## Local Yelp data (no Hub access at run time)
+
+`Yelp/yelp_review_full` is mirrored locally as Parquet and loaded from disk:
+
+```
+data/yelp_review_full/train.parquet   # 650,000 rows
+data/yelp_review_full/test.parquet    #  50,000 rows
+```
+
+`dataset/dataSplit_text_switch.py` resolves these files against (in order) an
+explicit `data_dir=` argument, `$YELP_REVIEW_FULL_DIR`, the current working
+directory, and the repository root, then calls
+
+```python
+load_dataset("parquet", data_files={"train": train_path, "test": test_path})
+```
+
+If the files are missing the loader prints a warning and falls back to the
+original `load_dataset("Yelp/yelp_review_full")` Hub call. The split protocol
+(seed 649, clean stratified metadata, Dirichlet alpha 0.1, equal client
+capacities, per-client U(0,1) label noise, clean test set) is unchanged.
+
 ## Smoke test
 
 ```bash
