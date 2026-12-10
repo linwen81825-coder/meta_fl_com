@@ -83,7 +83,7 @@ capacities, per-client U(0,1) label noise, clean test set) is unchanged.
 ## Smoke test
 
 ```bash
-PYTHONPATH="$PWD" python -m pytest tests/test_switch_transformer_top2.py tests/test_fedavg_switch_text.py -q
+PYTHONPATH="$PWD" python -m pytest tests/test_chunked_meta_aggregation.py tests/test_switch_transformer_top2.py tests/test_fedavg_switch_text.py -q
 ```
 
 ## Run on Yelp Review Full
