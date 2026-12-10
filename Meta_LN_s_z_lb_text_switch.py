@@ -149,6 +149,7 @@ def main():
     print("expert_aggregation=original_meta_mlp_per_layer_expert")
     print("nonexpert_aggregation=original_equal_client_fedavg")
     print("client_update=one_batch_autograd_grad_no_optimizer_step")
+    print("client_loader_seed_rule=seed+1000+(client_id+1)")
     print("load_balance_coef=0.0 (same as source commit)")
     print("EXPERIMENT_CONFIG_END", flush=True)
 
