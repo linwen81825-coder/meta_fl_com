@@ -144,6 +144,14 @@ def main():
     print(f"metadata_size={args.metadata_size}; meta_batch_size={args.meta_batch_size}")
     print(f"use_dirichlet={args.use_dirichlet}; dirichlet_alpha={args.dirichlet_alpha}")
     print(f"random_per_client_label_noise={args.label_noise}")
+    model_config = model.model_config
+    print(
+        "model_architecture="
+        f"encoder_layers={model_config.num_layers}; "
+        f"sparse_encoder_layers={model_config.num_sparse_encoder_layers}; "
+        f"d_model={model_config.d_model}; d_ff={model_config.d_ff}; "
+        f"num_heads={model_config.num_heads}"
+    )
     print(f"num_experts={args.num_experts}; top_k={args.top_k}; sparse_layers={num_sparse_layers}")
     print("meta_input=round_zscore_client_ce,layer_expert_valid_token_frequency")
     print("expert_aggregation=original_meta_mlp_per_layer_expert")
