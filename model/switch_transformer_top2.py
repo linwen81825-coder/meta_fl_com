@@ -11,6 +11,32 @@ import torch.nn.functional as F
 from transformers import AutoConfig, SwitchTransformersEncoderModel
 
 
+# Shared architecture for both initialization modes.
+# Only the encoder depth and number of sparse layers are reduced; hidden size,
+# attention heads, FFN width, vocabulary, expert count, and Top-2 routing stay fixed.
+TEXT_SWITCH_NUM_LAYERS = 4
+TEXT_SWITCH_NUM_SPARSE_LAYERS = 2
+
+
+def configure_shared_switch_config(config, num_experts=4):
+    """Apply one identical lightweight architecture to pretrained and scratch runs."""
+    if num_experts != 4:
+        raise ValueError("This migration keeps num_experts=4.")
+
+    config.num_layers = TEXT_SWITCH_NUM_LAYERS
+    config.num_sparse_encoder_layers = TEXT_SWITCH_NUM_SPARSE_LAYERS
+    # AutoConfig.__post_init__ computed this from the original 12/6 config.
+    # Recompute it after changing depth so sparse blocks remain at indices 1, 3.
+    config.encoder_sparse_step = (
+        config.num_layers // config.num_sparse_encoder_layers
+    )
+    config.num_experts = num_experts
+    config.router_jitter_noise = 0.0
+    config.router_ignore_padding_tokens = True
+    config.use_cache = False
+    return config
+
+
 def _top2_sparse_forward(self, hidden_states):
     batch, seq_len, hidden = hidden_states.shape
     flat = hidden_states.reshape(-1, hidden)
@@ -76,14 +102,13 @@ class SwitchTop2TextClassifier(nn.Module):
         if initialization not in {"pretrained", "scratch"}:
             raise ValueError("initialization must be pretrained or scratch")
 
-        config = AutoConfig.from_pretrained(model_name)
-        # The original experiments use four experts. The common public
-        # Switch-small checkpoint has eight; instantiate four and load the
-        # compatible shared/attention/first-four-expert tensors.
-        config.num_experts = num_experts
-        config.router_jitter_noise = 0.0
-        config.router_ignore_padding_tokens = True
-        config.use_cache = False
+        # Apply the exact same 4-layer / 2-sparse-layer configuration before
+        # either initialization path. Pretrained and scratch differ only in
+        # whether compatible checkpoint tensors are loaded.
+        config = configure_shared_switch_config(
+            AutoConfig.from_pretrained(model_name), num_experts=num_experts
+        )
+        self.model_config = config
         if initialization == "scratch":
             self.encoder = SwitchTransformersEncoderModel(config)
         else:
@@ -117,8 +142,12 @@ class SwitchTop2TextClassifier(nn.Module):
                 sparse_mlp.last_load_balance_loss = None
                 sparse_mlp.last_routing_weights = None
                 self.sparse_layers.append((layer_id, sparse_mlp))
-        if not self.sparse_layers:
-            raise RuntimeError("Checkpoint/config contains no sparse encoder layers.")
+        if len(self.sparse_layers) != TEXT_SWITCH_NUM_SPARSE_LAYERS:
+            raise RuntimeError(
+                "Expected exactly "
+                f"{TEXT_SWITCH_NUM_SPARSE_LAYERS} sparse encoder layers, "
+                f"found {len(self.sparse_layers)}."
+            )
 
     def forward(self, input_ids, attention_mask):
         for _, sparse_mlp in self.sparse_layers:
