@@ -269,21 +269,6 @@ def main():
             ]
             client_grads_cpu.extend(chunk_grads_cpu)
             del chunk_grads_cpu, chunk_grads_gpu
-            memory_status = ""
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-                allocated_gib = torch.cuda.memory_allocated(device) / (1024 ** 3)
-                reserved_gib = torch.cuda.memory_reserved(device) / (1024 ** 3)
-                memory_status = (
-                    f"; GPU allocated={allocated_gib:.2f} GiB"
-                    f"; reserved={reserved_gib:.2f} GiB"
-                )
-            print(
-                f"Round {round_idx + 1} | client gradients offloaded "
-                f"{chunk_end}/{args.num_clients} "
-                f"(chunk_size={chunk_end - chunk_start}){memory_status}",
-                flush=True,
-            )
 
         losses = torch.stack(client_losses).view(-1, 1)
         frequencies = torch.stack(client_freqs)  # [K, sparse_layers, E]
@@ -309,11 +294,6 @@ def main():
         expert_locations = {
             name: get_expert_location(name) for name in param_names
         }
-        print(
-            f"Round {round_idx + 1} | aggregating {args.num_clients} "
-            "CPU-offloaded client gradients...",
-            flush=True,
-        )
         aggregated = aggregate_client_gradients_cpu(
             named_params=named_params,
             client_grads_cpu=client_grads_cpu,
@@ -325,14 +305,8 @@ def main():
             batch_size=args.batch_size,
             learning_rate=current_lr,
             gradient_chunk_size=args.gradient_chunk_size,
-            log_progress=True,
         )
         del client_grads_cpu
-        print(
-            f"Round {round_idx + 1} | CPU gradient aggregation complete",
-            flush=True,
-        )
-
         # Meta update on a clean metadata mini-batch, exactly once per round.
         try:
             meta_batch = next(meta_iter)
