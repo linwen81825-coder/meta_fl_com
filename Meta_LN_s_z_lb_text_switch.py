@@ -171,6 +171,7 @@ def main():
         f"label_noise={args.label_noise} | seed={args.seed} | device={device}",
         flush=True,
     )
+    model_config = model.model_config
     print(
         f"Model | layers={model_config.num_layers} | "
         f"sparse_layers={num_sparse_layers} | hidden={model_config.d_model} | "
