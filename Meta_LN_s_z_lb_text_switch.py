@@ -269,12 +269,19 @@ def main():
             ]
             client_grads_cpu.extend(chunk_grads_cpu)
             del chunk_grads_cpu, chunk_grads_gpu
+            memory_status = ""
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
+                allocated_gib = torch.cuda.memory_allocated(device) / (1024 ** 3)
+                reserved_gib = torch.cuda.memory_reserved(device) / (1024 ** 3)
+                memory_status = (
+                    f"; GPU allocated={allocated_gib:.2f} GiB"
+                    f"; reserved={reserved_gib:.2f} GiB"
+                )
             print(
                 f"Round {round_idx + 1} | client gradients offloaded "
                 f"{chunk_end}/{args.num_clients} "
-                f"(chunk_size={chunk_end - chunk_start})",
+                f"(chunk_size={chunk_end - chunk_start}){memory_status}",
                 flush=True,
             )
 
