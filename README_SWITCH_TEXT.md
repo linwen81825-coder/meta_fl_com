@@ -1,0 +1,157 @@
+# Switch Transformer Top-2 text experiments
+
+This branch is based directly on `2db7e24748bfcb48c368fa651a09a3d54ecea3d3`.
+The original image training files are untouched.
+
+## What is preserved from the source Meta-FL implementation
+
+- all clients participate in every round;
+- one client mini-batch per round and pseudo-gradients via `torch.autograd.grad`;
+- no local `optimizer.step()`;
+- MetaNet input remains exactly two features: per-round Z-scored client CE loss and expert activation frequency;
+- the original sigmoid MLP (2 -> 500 -> 1) produces client weights independently for each expert;
+- expert parameters use MetaNet-weighted client gradients;
+- all non-expert parameters use equal-client FedAvg;
+- one clean, class-stratified metadata mini-batch updates MetaNet after the pseudo-model update;
+- the original load-balance coefficient remains 0.0.
+
+Only model-interface adaptations are made: text batches, Top-2 token dispatch, valid-token routing statistics, per-sample expert counts for the original expert-gradient normalization, and functional parameter updates for standard Hugging Face parameters.
+
+## Data partition protocol
+
+The text splitter follows the source image splitter's protocol:
+
+1. seed 649 by default;
+2. reserve a clean class-stratified metadata subset (1000 total by default);
+3. allocate the remaining training rows to 100 clients;
+4. use per-class Dirichlet preferences with alpha 0.1 and identical final client capacities;
+5. independently draw each client's label-noise rate from U(0, 1), then randomly replace that proportion of its labels with a uniformly sampled class (replacement may equal the original label, as in the source);
+6. keep test labels clean and metadata labels clean.
+
+This is label-skew Dirichlet partitioning with equal client sample counts, not client-size imbalance.
+
+## Two initializations
+
+Both use the same code and architecture; only `--initialization` changes.
+
+- `pretrained`: loads pretrained Switch encoder weights.
+- `scratch`: initializes the same Switch encoder architecture from scratch.
+
+The example checkpoint `google/switch-base-8` has eight experts, while the original experiment fixes four. The implementation keeps the first four expert parameter sets and initializes the four-way router afresh because its output dimension changes from 8 to 4. This is explicit and logged in the model-loading warnings; it is not a fully pretrained router.
+
+## Install
+
+```bash
+pip install -r requirements-switch-text.txt
+```
+
+## Local Yelp data (no Hub access at run time)
+
+`Yelp/yelp_review_full` is mirrored locally as Parquet and loaded from disk:
+
+```
+data/yelp_review_full/train.parquet   # 650,000 rows
+data/yelp_review_full/test.parquet    #  50,000 rows
+```
+
+`dataset/dataSplit_text_switch.py` resolves these files against (in order) an
+explicit `data_dir=` argument, `$YELP_REVIEW_FULL_DIR`, the current working
+directory, and the repository root, then calls
+
+```python
+load_dataset("parquet", data_files={"train": train_path, "test": test_path})
+```
+
+If the files are missing the loader prints a warning and falls back to the
+original `load_dataset("Yelp/yelp_review_full")` Hub call. The split protocol
+(seed 649, clean stratified metadata, Dirichlet alpha 0.1, equal client
+capacities, per-client U(0,1) label noise, clean test set) is unchanged.
+
+## Smoke test
+
+```bash
+PYTHONPATH="$PWD" python -m pytest tests/test_switch_transformer_top2.py tests/test_fedavg_switch_text.py -q
+```
+
+## Run on Yelp Review Full
+
+Pretrained:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python Meta_LN_s_z_lb_text_switch.py \
+  --dataset yelp_review_full --initialization pretrained \
+  --model_name google/switch-base-8 --device cuda:0 \
+  --num_clients 100 --num_rounds 1000 \
+  --batch_size 64 --meta_batch_size 128 --metadata_size 1000 \
+  --max_length 128 --num_experts 4 --top_k 2 --local_batches 1 \
+  --lr 0.025 --min_lr 0.001 --meta_lr 1e-4 \
+  --use_dirichlet true --dirichlet_alpha 0.1 --label_noise true \
+  --seed 649 --save_dir ./save_text_switch/yelp_pretrained
+```
+
+From scratch:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python Meta_LN_s_z_lb_text_switch.py \
+  --dataset yelp_review_full --initialization scratch \
+  --model_name google/switch-base-8 --device cuda:0 \
+  --num_clients 100 --num_rounds 1000 \
+  --batch_size 64 --meta_batch_size 128 --metadata_size 1000 \
+  --max_length 128 --num_experts 4 --top_k 2 --local_batches 1 \
+  --lr 0.025 --min_lr 0.001 --meta_lr 1e-4 \
+  --use_dirichlet true --dirichlet_alpha 0.1 --label_noise true \
+  --seed 649 --save_dir ./save_text_switch/yelp_scratch
+```
+
+Run the two jobs separately if they share one GPU. The code is not merged to the default branch by this PR.
+
+## Independent FedAvg baseline
+
+The independent standard FedAvg implementation is `FedAvg_LN_s_text_switch.py`.
+It uses the same `SwitchTop2TextClassifier`, tokenizer, dataset splitter,
+metadata reservation, client partitions, label-noise draw, and clean test set
+as the Meta-FL script. With the same seed, each client DataLoader also has an
+independent persistent shuffle generator, so the per-round local mini-batch
+sequence is aligned between the two methods.
+
+FedAvg retains the source CNN FedAvg optimizer protocol:
+
+- all 100 clients participate in every round;
+- one local mini-batch per client per round;
+- local SGD with `optimizer.step()`;
+- momentum state is retained separately for each client on CPU;
+- full client model deltas are averaged equally at the server;
+- source defaults: momentum 0.2, weight decay 5e-4, Nesterov false,
+  cosine learning rate 0.025 to 0.001, load-balance coefficient 0.0.
+
+The Switch-specific adaptation normalizes expert gradients by the number of
+client examples that routed at least one valid token to each expert in each
+sparse layer. Padding tokens are excluded. This is the text analogue of the
+expert-routed-sample normalization in the source FedAvg implementation.
+
+### Run FedAvg on Yelp Review Full
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python FedAvg_LN_s_text_switch.py \\
+  --dataset yelp_review_full --initialization pretrained \\
+  --model_name google/switch-base-8 --device cuda:0 \\
+  --num_clients 100 --num_rounds 1000 \\
+  --batch_size 64 --meta_batch_size 128 --metadata_size 1000 \\
+  --max_length 128 --num_experts 4 --top_k 2 --local_batches 1 \\
+  --lr 0.025 --min_lr 0.001 --momentum 0.2 --weight_decay 0.0005 \\
+  --load_balance_coef 0.0 \\
+  --use_dirichlet true --dirichlet_alpha 0.1 --label_noise true \\
+  --seed 649 --save_dir ./save_text_switch/fedavg_yelp_pretrained
+```
+
+Use `--initialization scratch` for the from-scratch comparison. Run the
+matching Meta-FL command with the same dataset, initialization, model name,
+client count, batch size, metadata size, max length, partition/noise flags,
+and seed.
+
+**Memory note:** retaining independent SGD momentum for 100 clients follows
+the original FedAvg implementation but can require substantial host RAM for a
+large Switch model. The script prints an estimate before training. Setting
+`--persist_client_momentum false` resets each client's optimizer state every
+round and changes that optimizer-state detail from the source baseline; keep
+the default `true` for the faithful comparison.
