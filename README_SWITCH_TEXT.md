@@ -82,3 +82,54 @@ CUDA_VISIBLE_DEVICES=0 python Meta_LN_s_z_lb_text_switch.py \
 ```
 
 Run the two jobs separately if they share one GPU. The code is not merged to the default branch by this PR.
+
+## Independent FedAvg baseline
+
+The independent standard FedAvg implementation is `FedAvg_LN_s_text_switch.py`.
+It uses the same `SwitchTop2TextClassifier`, tokenizer, dataset splitter,
+metadata reservation, client partitions, label-noise draw, and clean test set
+as the Meta-FL script. With the same seed, each client DataLoader also has an
+independent persistent shuffle generator, so the per-round local mini-batch
+sequence is aligned between the two methods.
+
+FedAvg retains the source CNN FedAvg optimizer protocol:
+
+- all 100 clients participate in every round;
+- one local mini-batch per client per round;
+- local SGD with `optimizer.step()`;
+- momentum state is retained separately for each client on CPU;
+- full client model deltas are averaged equally at the server;
+- source defaults: momentum 0.2, weight decay 5e-4, Nesterov false,
+  cosine learning rate 0.025 to 0.001, load-balance coefficient 0.0.
+
+The Switch-specific adaptation normalizes expert gradients by the number of
+client examples that routed at least one valid token to each expert in each
+sparse layer. Padding tokens are excluded. This is the text analogue of the
+expert-routed-sample normalization in the source FedAvg implementation.
+
+### Run FedAvg on Yelp Review Full
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python FedAvg_LN_s_text_switch.py \\
+  --dataset yelp_review_full --initialization pretrained \\
+  --model_name google/switch-base-8 --device cuda:0 \\
+  --num_clients 100 --num_rounds 1000 \\
+  --batch_size 64 --meta_batch_size 128 --metadata_size 1000 \\
+  --max_length 128 --num_experts 4 --top_k 2 --local_batches 1 \\
+  --lr 0.025 --min_lr 0.001 --momentum 0.2 --weight_decay 0.0005 \\
+  --load_balance_coef 0.0 \\
+  --use_dirichlet true --dirichlet_alpha 0.1 --label_noise true \\
+  --seed 649 --save_dir ./save_text_switch/fedavg_yelp_pretrained
+```
+
+Use `--initialization scratch` for the from-scratch comparison. Run the
+matching Meta-FL command with the same dataset, initialization, model name,
+client count, batch size, metadata size, max length, partition/noise flags,
+and seed.
+
+**Memory note:** retaining independent SGD momentum for 100 clients follows
+the original FedAvg implementation but can require substantial host RAM for a
+large Switch model. The script prints an estimate before training. Setting
+`--persist_client_momentum false` resets each client's optimizer state every
+round and changes that optimizer-state detail from the source baseline; keep
+the default `true` for the faithful comparison.
