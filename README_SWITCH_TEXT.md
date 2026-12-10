@@ -30,14 +30,21 @@ The text splitter follows the source image splitter's protocol:
 
 This is label-skew Dirichlet partitioning with equal client sample counts, not client-size imbalance.
 
-## Two initializations
+## One shared lightweight architecture, two initializations
 
-Both use the same code and architecture; only `--initialization` changes.
+Both initialization modes instantiate exactly the same encoder architecture. The architecture is fixed in `model/switch_transformer_top2.py` and applied before either initialization path:
 
-- `pretrained`: loads pretrained Switch encoder weights.
-- `scratch`: initializes the same Switch encoder architecture from scratch.
+- encoder layers: 4 (reduced from 12);
+- sparse encoder / MoE layers: 2 (at encoder block indices 1 and 3);
+- hidden size, attention heads, FFN width, vocabulary, and other checkpoint dimensions: unchanged from the selected Switch checkpoint;
+- experts: 4; routing: Top-2.
 
-The example checkpoint `google/switch-base-8` has eight experts, while the original experiment fixes four. The implementation keeps the first four expert parameter sets and initializes the four-way router afresh because its output dimension changes from 8 to 4. This is explicit and logged in the model-loading warnings; it is not a fully pretrained router.
+Only the initial weights differ:
+
+- `pretrained`: loads compatible weights from the checkpoint into this 4-layer architecture. Layers beyond the first four are not instantiated. The example `google/switch-base-8` checkpoint has eight experts; the implementation instantiates four and can load the first four expert MLPs, while the four-way router is newly initialized because its output dimension changes from 8 to 4. Thus the encoder is initialized from pretrained weights, but the router is not fully pretrained.
+- `scratch`: instantiates the same 4-layer / 2-sparse-layer / 4-expert / Top-2 architecture and initializes all encoder weights randomly. It reads the same checkpoint config for dimensions/tokenizer compatibility but does not load checkpoint weights.
+
+For a fair comparison, keep dataset, tokenizer, sequence length, batch size, client partition, label-noise seed, and all optimizer/Meta-FL settings identical. The only intended difference is pretrained versus random initialization.
 
 ## Install
 
