@@ -38,5 +38,10 @@ def test_switch_sparse_mlp_top2_routes_and_backpropagates():
     )
     output.square().mean().backward()
     assert hidden.grad is not None
-    assert mlp.experts["expert_0"].wi.weight.grad is not None
+    expert_grads = [
+        expert.wi.weight.grad
+        for expert in mlp.experts.values()
+        if expert.wi.weight.grad is not None
+    ]
+    assert expert_grads, "At least one selected expert must receive gradients."
     assert mlp.router.classifier.weight.grad is not None
