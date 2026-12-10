@@ -1,6 +1,6 @@
 # Switch Transformer Top-2 text experiments
 
-This branch is based directly on `2db7e24748bfcb48c368fa651a09a3d54ecea3d3`.
+This branch is based directly on `4b204083e075ddb187ddbde319e434aefa0504ad`.
 The original image training files are untouched.
 
 ## What is preserved from the source Meta-FL implementation
