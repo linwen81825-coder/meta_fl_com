@@ -48,7 +48,7 @@ pip install -r requirements-switch-text.txt
 ## Smoke test
 
 ```bash
-PYTHONPATH="$PWD" python -m pytest tests/test_switch_transformer_top2.py -q
+PYTHONPATH="$PWD" python -m pytest tests/test_switch_transformer_top2.py tests/test_fedavg_switch_text.py -q
 ```
 
 ## Run on Yelp Review Full
