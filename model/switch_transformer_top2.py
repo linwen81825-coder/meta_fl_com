@@ -93,6 +93,13 @@ class SwitchTop2TextClassifier(nn.Module):
                 ignore_mismatched_sizes=True,
             )
 
+        # Keep the full model in FP32. The public Switch checkpoint may be
+        # stored/loaded as BF16, while the newly initialized classifier head
+        # is FP32. More importantly, the original Meta-FL update path computes
+        # and aggregates full-precision gradients; do not silently introduce
+        # mixed-precision behavior in this faithful migration.
+        self.encoder = self.encoder.float()
+
         self.num_experts = num_experts
         self.dropout = nn.Dropout(dropout)
         self.classifier = nn.Linear(config.d_model, num_classes)
