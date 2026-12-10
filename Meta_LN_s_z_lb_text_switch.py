@@ -302,6 +302,11 @@ def main():
         expert_locations = {
             name: get_expert_location(name) for name in param_names
         }
+        print(
+            f"Round {round_idx + 1} | aggregating {args.num_clients} "
+            "CPU-offloaded client gradients...",
+            flush=True,
+        )
         aggregated = aggregate_client_gradients_cpu(
             named_params=named_params,
             client_grads_cpu=client_grads_cpu,
@@ -315,6 +320,10 @@ def main():
             gradient_chunk_size=args.gradient_chunk_size,
         )
         del client_grads_cpu
+        print(
+            f"Round {round_idx + 1} | CPU gradient aggregation complete",
+            flush=True,
+        )
 
         # Meta update on a clean metadata mini-batch, exactly once per round.
         try:
