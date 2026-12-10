@@ -171,8 +171,18 @@ def get_text_data_loaders(
             f"noise_rate={noise_rate:.6f}, "
             f"label_distribution={dict(Counter(train_data.targets[i] for i in indices))}"
         )
+        # Give each client an independent, persistent shuffle generator.
+        # This makes the per-round local mini-batch sequence reproducible and
+        # identical between Meta-FL and FedAvg when they use the same seed.
+        client_generator = torch.Generator()
+        client_generator.manual_seed(int(seed) + 1000 + client_id + 1)
         client_loaders.append(
-            DataLoader(Subset(train_data, indices), batch_size=batch_size, shuffle=True)
+            DataLoader(
+                Subset(train_data, indices),
+                batch_size=batch_size,
+                shuffle=True,
+                generator=client_generator,
+            )
         )
 
     test_loader = DataLoader(test_data, batch_size=batch_size, shuffle=False)
