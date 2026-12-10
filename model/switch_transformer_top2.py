@@ -37,14 +37,11 @@ def _top2_sparse_forward(self, hidden_states):
         positions = torch.nonzero(top_indices == expert_id, as_tuple=False)
         if positions.numel() == 0:
             continue
-        token_ids, rank_ids = positions[:, 0], positions[:, 1]
-        token_ids = token_ids[valid.index_select(0, token_ids)]
-        rank_ids = rank_ids[:token_ids.numel()] if token_ids.numel() else rank_ids[:0]
-        if token_ids.numel() == 0:
-            continue
-        # Recompute matching rank indices after valid-token filtering.
+        # Keep token indices and top-2 rank indices aligned while excluding padding.
         positions = torch.nonzero((top_indices == expert_id) & valid.unsqueeze(1), as_tuple=False)
         token_ids, rank_ids = positions[:, 0], positions[:, 1]
+        if token_ids.numel() == 0:
+            continue
         expert = self.experts[f"expert_{expert_id}"]
         expert_out = expert(flat.index_select(0, token_ids))
         gate = top_weights[token_ids, rank_ids].unsqueeze(-1)
