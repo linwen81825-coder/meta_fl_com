@@ -14,6 +14,7 @@ import copy
 import math
 import os
 import random
+from contextlib import nullcontext
 
 import numpy as np
 import torch
@@ -38,6 +39,12 @@ def move_batch(batch, device):
         batch["attention_mask"].to(device, non_blocking=True),
         batch["label"].to(device=device, dtype=torch.long, non_blocking=True),
     )
+
+
+def autocast_context(device, enabled):
+    if enabled and device.type == "cuda":
+        return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return nullcontext()
 
 
 def get_expert_location(name):
@@ -108,6 +115,7 @@ def client_train(
     load_balance_coef,
     device,
     num_experts=4,
+    amp_enabled=False,
 ):
     """Run the original FedAvg local SGD update for one client."""
     model.train()
@@ -127,8 +135,9 @@ def client_train(
             input_ids, attention_mask, labels = move_batch(batch, device)
             optimizer.zero_grad(set_to_none=True)
 
-            logits = model(input_ids, attention_mask)
-            cross_entropy_loss = criterion(logits, labels)
+            with autocast_context(device, amp_enabled):
+                logits = model(input_ids, attention_mask)
+            cross_entropy_loss = criterion(logits.float(), labels)
 
             balance_losses = [
                 sparse_mlp.last_load_balance_loss
@@ -224,7 +233,7 @@ def update_model(model, averaged_updates):
             value.add_(delta)
 
 
-def evaluate(model, loader, criterion, device):
+def evaluate(model, loader, criterion, device, amp_enabled=False):
     model.eval()
     total_loss = 0.0
     correct = 0
@@ -232,8 +241,9 @@ def evaluate(model, loader, criterion, device):
     with torch.no_grad():
         for batch in loader:
             input_ids, attention_mask, labels = move_batch(batch, device)
-            logits = model(input_ids, attention_mask)
-            loss = criterion(logits, labels)
+            with autocast_context(device, amp_enabled):
+                logits = model(input_ids, attention_mask)
+            loss = criterion(logits.float(), labels)
             total_loss += loss.item() * labels.size(0)
             correct += (logits.argmax(dim=-1) == labels).sum().item()
             total += labels.size(0)
@@ -251,18 +261,28 @@ def main():
     )
     parser.add_argument(
         "--initialization",
-        choices=["pretrained", "scratch"],
-        required=True,
+        choices=["scratch"],
+        default="scratch",
     )
-    parser.add_argument("--model_name", default="google/switch-base-8")
+    parser.add_argument(
+        "--tokenizer_name", "--model_name", dest="tokenizer_name",
+        default="google/switch-base-8",
+        help="Tokenizer source only; no pretrained model weights/config are loaded.",
+    )
     parser.add_argument("--num_clients", type=int, default=100)
     parser.add_argument("--num_rounds", type=int, default=1000)
-    parser.add_argument("--batch_size", type=int, default=64)
-    parser.add_argument("--meta_batch_size", type=int, default=128)
+    parser.add_argument("--batch_size", type=int, default=16)
+    parser.add_argument("--meta_batch_size", type=int, default=32)
     parser.add_argument("--metadata_size", type=int, default=1000)
     parser.add_argument("--max_length", type=int, default=128)
+    parser.add_argument("--tokenize_batch_size", type=int, default=1024)
     parser.add_argument("--num_experts", type=int, default=4)
     parser.add_argument("--top_k", type=int, default=2)
+    parser.add_argument("--num_layers", type=int, default=2)
+    parser.add_argument("--d_model", type=int, default=256)
+    parser.add_argument("--d_ff", type=int, default=512)
+    parser.add_argument("--num_heads", type=int, default=4)
+    parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--local_batches", type=int, default=1)
     parser.add_argument("--lr", type=float, default=0.025)
     parser.add_argument("--min_lr", type=float, default=0.001)
@@ -277,8 +297,11 @@ def main():
     parser.add_argument("--label_noise", type=str, default="true")
     parser.add_argument("--seed", type=int, default=649)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--amp", type=str, default="true")
+    parser.add_argument("--eval_every", type=int, default=10)
     parser.add_argument("--cache_dir", default=None)
-    parser.add_argument("--save_dir", default="./save_text_switch/fedavg")
+    parser.add_argument("--data_dir", default=None)
+    parser.add_argument("--save_dir", default="./save_text_switch_scratch/fedavg")
     parser.add_argument("--save_every", type=int, default=50)
     args = parser.parse_args()
 
@@ -288,6 +311,10 @@ def main():
         raise ValueError("The source FedAvg protocol uses exactly one local batch per round.")
     if args.momentum < 0:
         raise ValueError("--momentum must be non-negative.")
+    if args.eval_every <= 0:
+        raise ValueError("--eval_every must be a positive integer.")
+    if args.tokenize_batch_size <= 0:
+        raise ValueError("--tokenize_batch_size must be a positive integer.")
 
     use_dirichlet = args.use_dirichlet.lower() == "true"
     use_label_noise = args.label_noise.lower() == "true"
@@ -299,11 +326,21 @@ def main():
         device = torch.device(args.device)
     else:
         device = torch.device("cpu")
+    amp_enabled = (
+        args.amp.lower() == "true"
+        and device.type == "cuda"
+        and torch.cuda.is_bf16_supported()
+    )
 
     os.makedirs(args.save_dir, exist_ok=True)
     tokenizer = AutoTokenizer.from_pretrained(
-        args.model_name, cache_dir=args.cache_dir
+        args.tokenizer_name, cache_dir=args.cache_dir
     )
+    tokenizer.padding_side = "right"
+    if tokenizer.pad_token_id is None:
+        if tokenizer.eos_token is None:
+            raise ValueError("Tokenizer must provide a pad_token_id or eos_token.")
+        tokenizer.pad_token = tokenizer.eos_token
 
     # Calling the same splitter with the same seed gives Meta-FL and FedAvg
     # identical metadata reservation, client indices, Dirichlet allocation,
@@ -321,6 +358,8 @@ def main():
         isnoise=use_label_noise,
         seed=args.seed,
         cache_dir=args.cache_dir,
+        data_dir=args.data_dir,
+        tokenize_batch_size=args.tokenize_batch_size,
     )
 
     num_classes = {
@@ -330,9 +369,15 @@ def main():
     }[args.dataset]
     model = SwitchTop2TextClassifier(
         num_classes=num_classes,
-        model_name=args.model_name,
-        initialization=args.initialization,
+        vocab_size=len(tokenizer),
+        pad_token_id=tokenizer.pad_token_id,
+        eos_token_id=tokenizer.eos_token_id or tokenizer.pad_token_id,
         num_experts=args.num_experts,
+        num_layers=args.num_layers,
+        d_model=args.d_model,
+        d_ff=args.d_ff,
+        num_heads=args.num_heads,
+        dropout=args.dropout,
     ).to(device)
     criterion = nn.CrossEntropyLoss()
 
@@ -355,22 +400,33 @@ def main():
     print("EXPERIMENT_CONFIG_BEGIN")
     print("method=standard_fedavg")
     print(f"dataset={args.dataset}")
-    print(f"initialization={args.initialization}")
-    print(f"checkpoint={args.model_name}")
-    print(f"device={device}")
+    print("initialization=scratch")
+    print(f"tokenizer_source={args.tokenizer_name}")
+    print(f"device={device}; amp_bf16={amp_enabled}")
     print(f"num_clients={args.num_clients}; clients_per_round={args.num_clients}")
     print(f"num_rounds={args.num_rounds}; batch_size={args.batch_size}")
     print(f"local_batches={args.local_batches}; local_epochs=1")
-    print(f"metadata_size={args.metadata_size}; max_length={args.max_length}")
+    print(
+        f"metadata_size={args.metadata_size}; max_length={args.max_length}; "
+        f"eval_every={args.eval_every}"
+    )
     print(f"use_dirichlet={use_dirichlet}; dirichlet_alpha={args.dirichlet_alpha}")
     print(f"random_per_client_label_noise={use_label_noise}")
     model_config = model.model_config
+    total_parameters = sum(parameter.numel() for parameter in model.parameters())
+    expert_groups = model.named_expert_parameter_groups()
+    expert_parameters = sum(
+        parameter.numel()
+        for group in expert_groups.values()
+        for _, parameter in group
+    )
     print(
         "model_architecture="
         f"encoder_layers={model_config.num_layers}; "
         f"sparse_encoder_layers={model_config.num_sparse_encoder_layers}; "
         f"d_model={model_config.d_model}; d_ff={model_config.d_ff}; "
-        f"num_heads={model_config.num_heads}"
+        f"num_heads={model_config.num_heads}; total_params={total_parameters:,}; "
+        f"expert_params={expert_parameters:,}; independent_expert_classifiers=4"
     )
     print(f"num_experts={args.num_experts}; top_k={args.top_k}; sparse_layers={len(model.sparse_layers)}")
     print("client_optimizer=SGD")
@@ -439,6 +495,7 @@ def main():
                 load_balance_coef=args.load_balance_coef,
                 device=device,
                 num_experts=args.num_experts,
+                amp_enabled=amp_enabled,
             )
             client_losses.append(train_loss)
             accumulate_weight_updates(update_sums, weight_updates)
@@ -462,14 +519,26 @@ def main():
         model.load_state_dict(global_state_gpu, strict=True)
         update_model(model, averaged_updates)
 
-        test_loss, test_acc = evaluate(model, test_loader, criterion, device)
-        best_acc = max(best_acc, test_acc)
+        should_evaluate = (
+            (round_idx + 1) % args.eval_every == 0
+            or round_idx + 1 == args.num_rounds
+        )
+        if should_evaluate:
+            test_loss, test_acc = evaluate(
+                model, test_loader, criterion, device, amp_enabled=amp_enabled
+            )
+            best_acc = max(best_acc, test_acc)
+            evaluation_text = (
+                f"Test Loss: {test_loss:.4f} | Test Acc: {test_acc:.2f}% | "
+                f"Best Acc: {best_acc:.2f}%"
+            )
+        else:
+            evaluation_text = f"Test: skipped (eval_every={args.eval_every}) | Best Acc: {best_acc:.2f}%"
         mean_client_loss = sum(client_losses) / max(len(client_losses), 1)
 
         print(
             f"Round {round_idx + 1} | Client Loss: {mean_client_loss:.4f} | "
-            f"Test Loss: {test_loss:.4f} | Test Acc: {test_acc:.2f}% | "
-            f"Best Acc: {best_acc:.2f}%",
+            f"{evaluation_text}",
             flush=True,
         )
 
