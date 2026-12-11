@@ -65,12 +65,22 @@ class EncodedTextDataset(Dataset):
         max_length=128,
         tokenize_batch_size=1024,
     ):
-        if isinstance(rows, dict):
-            texts = rows["text"]
+        if hasattr(rows, "column_names"):
+            # Hugging Face Dataset: fetch text in small slices rather than
+            # materializing all 650k Yelp strings in a second Python list.
+            total_rows = len(rows)
             labels = rows["label"]
+            get_text_batch = lambda start, end: rows[start:end]["text"]
+        elif isinstance(rows, dict):
+            total_rows = len(rows["text"])
+            labels = rows["label"]
+            get_text_batch = lambda start, end: rows["text"][start:end]
         else:
-            texts = [row["text"] for row in rows]
+            total_rows = len(rows)
             labels = [row["label"] for row in rows]
+            get_text_batch = lambda start, end: [
+                rows[index]["text"] for index in range(start, end)
+            ]
 
         self.targets = np.asarray(labels, dtype=np.int64)
         self.pad_token_id = tokenizer.pad_token_id
@@ -80,10 +90,9 @@ class EncodedTextDataset(Dataset):
 
         flat_chunks = []
         length_chunks = []
-        total_rows = len(texts)
         for start in range(0, total_rows, int(tokenize_batch_size)):
             end = min(start + int(tokenize_batch_size), total_rows)
-            batch_texts = [str(text) for text in texts[start:end]]
+            batch_texts = [str(text) for text in get_text_batch(start, end)]
             encoded = tokenizer(
                 batch_texts,
                 truncation=True,
