@@ -236,7 +236,13 @@ class SwitchTop2TextClassifier(nn.Module):
                 f"{len(self.sparse_layers)}."
             )
 
-        self.sparse_layer_id, self.classification_moe = self.sparse_layers[-1]
+        self.sparse_layer_id = self.sparse_layers[-1][0]
+
+    @property
+    def classification_moe(self):
+        # Return the already-registered encoder submodule without registering
+        # a second alias in nn.Module (which would duplicate state_dict keys).
+        return self.sparse_layers[-1][1]
 
     def _classify_with_routed_experts(self, hidden_states, attention_mask):
         batch_size, sequence_length, hidden_size = hidden_states.shape
