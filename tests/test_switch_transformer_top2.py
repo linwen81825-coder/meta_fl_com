@@ -1,88 +1,103 @@
 import torch
-from transformers import SwitchTransformersConfig, SwitchTransformersEncoderModel
-from transformers.models.switch_transformers.modeling_switch_transformers import SwitchTransformersSparseMLP
+import torch.nn as nn
 
 from model.switch_transformer_top2 import (
     TEXT_SWITCH_NUM_LAYERS,
     TEXT_SWITCH_NUM_SPARSE_LAYERS,
-    _top2_sparse_forward,
-    configure_shared_switch_config,
+    SwitchTop2TextClassifier,
 )
 
 
-def test_switch_sparse_mlp_top2_routes_and_backpropagates():
-    config = SwitchTransformersConfig(
-        vocab_size=64,
-        d_model=16,
-        d_kv=4,
-        d_ff=32,
-        num_heads=4,
-        num_layers=2,
-        num_decoder_layers=2,
+def test_small_scratch_switch_has_one_top2_sparse_layer_and_five_class_logits():
+    torch.manual_seed(649)
+    model = SwitchTop2TextClassifier(
+        num_classes=5,
+        vocab_size=128,
+        pad_token_id=0,
+        eos_token_id=1,
         num_experts=4,
-        expert_capacity=128,
-        router_bias=False,
-        router_jitter_noise=0.0,
-        router_ignore_padding_tokens=True,
+        num_layers=TEXT_SWITCH_NUM_LAYERS,
+        d_model=32,
+        d_ff=64,
+        num_heads=4,
+        dropout=0.0,
     )
-    mlp = SwitchTransformersSparseMLP(config)
-    mlp.forward = _top2_sparse_forward.__get__(mlp, type(mlp))
-    mlp._active_attention_mask = torch.tensor(
-        [[1, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.long
-    )
-    hidden = torch.randn(2, 4, 16, requires_grad=True)
-    output = mlp(hidden)
 
-    assert output.shape == hidden.shape
-    assert mlp.last_selected_experts.shape == (2, 4, 2)
-    assert torch.all(mlp.last_activation_frequency >= 0)
+    input_ids = torch.tensor(
+        [
+            [4, 5, 6, 7, 0, 0],
+            [8, 9, 10, 11, 12, 1],
+        ],
+        dtype=torch.long,
+    )
+    attention_mask = torch.tensor(
+        [
+            [1, 1, 1, 1, 0, 0],
+            [1, 1, 1, 1, 1, 1],
+        ],
+        dtype=torch.long,
+    )
+
+    logits = model(input_ids, attention_mask)
+    assert logits.shape == (2, 5)
+    assert len(model.sparse_layers) == TEXT_SWITCH_NUM_SPARSE_LAYERS == 1
+
+    layer_id, sparse_mlp = model.sparse_layers[0]
+    assert layer_id == 1
+    assert sparse_mlp.last_selected_experts.shape == (2, 6, 2)
     assert torch.allclose(
-        mlp.last_activation_frequency.sum(),
+        sparse_mlp.last_activation_frequency.sum(),
         torch.tensor(2.0),
         atol=1e-5,
     )
-    output.square().mean().backward()
-    assert hidden.grad is not None
-    expert_grads = [
-        expert.wi.weight.grad
-        for expert in mlp.experts.values()
-        if expert.wi.weight.grad is not None
-    ]
-    assert expert_grads, "At least one selected expert must receive gradients."
-    assert mlp.router.classifier.weight.grad is not None
 
-
-def test_pretrained_and_scratch_share_the_same_lightweight_switch_architecture():
-    # Start from the public checkpoint's encoder dimensions/depth and apply
-    # the shared architecture transformation used by both init paths.
-    config = SwitchTransformersConfig(
-        vocab_size=64,
-        d_model=16,
-        d_kv=4,
-        d_ff=32,
-        num_heads=4,
-        num_layers=12,
-        num_sparse_encoder_layers=6,
-        num_decoder_layers=12,
-        num_sparse_decoder_layers=6,
-        num_experts=8,
-        expert_capacity=128,
-        router_jitter_noise=0.0,
-        router_ignore_padding_tokens=True,
+    # Padding tokens must not contribute to the activation-frequency feature.
+    selected = sparse_mlp.last_selected_experts
+    valid = attention_mask.bool()
+    manual_frequencies = torch.stack(
+        [
+            (((selected == expert_id).sum(dim=-1)) * valid).sum()
+            / valid.sum()
+            for expert_id in range(4)
+        ]
     )
-    config = configure_shared_switch_config(config, num_experts=4)
-    encoder = SwitchTransformersEncoderModel(config)
+    torch.testing.assert_close(
+        sparse_mlp.last_activation_frequency,
+        manual_frequencies.float(),
+    )
 
-    sparse_ids = [
-        index
-        for index, block in enumerate(encoder.encoder.block)
-        if getattr(block.layer[-1], "is_sparse", False)
-    ]
-    assert len(encoder.encoder.block) == TEXT_SWITCH_NUM_LAYERS == 4
-    assert config.num_sparse_encoder_layers == TEXT_SWITCH_NUM_SPARSE_LAYERS == 2
-    assert config.encoder_sparse_step == 2
-    assert config.num_experts == 4
-    assert config.d_model == 16
-    assert config.d_ff == 32
-    assert config.num_heads == 4
-    assert sparse_ids == [1, 3]
+    loss = nn.CrossEntropyLoss()(logits, torch.tensor([0, 4]))
+    loss.backward()
+
+    groups = model.named_expert_parameter_groups()
+    assert set(groups) == {(1, 0), (1, 1), (1, 2), (1, 3)}
+    selected_experts = set(selected[valid].reshape(-1).tolist())
+    for expert_id in range(4):
+        group_names = [name for name, _ in groups[(1, expert_id)]]
+        assert any(name.endswith("classifier.weight") for name in group_names)
+        assert any(".wi.weight" in name for name in group_names)
+        classifier = sparse_mlp.experts[f"expert_{expert_id}"].classifier
+        assert isinstance(classifier, nn.Linear)
+        if expert_id in selected_experts:
+            assert classifier.weight.grad is not None
+            assert torch.isfinite(classifier.weight.grad).all()
+
+    assert sparse_mlp.router.classifier.weight.grad is not None
+
+
+def test_expert_classifier_parameters_are_inside_the_expert_groups():
+    model = SwitchTop2TextClassifier(
+        num_classes=5,
+        vocab_size=64,
+        pad_token_id=0,
+        eos_token_id=1,
+        d_model=32,
+        d_ff=64,
+        num_heads=4,
+        dropout=0.0,
+    )
+    groups = model.named_expert_parameter_groups()
+    for expert_id in range(4):
+        names = [name for name, _ in groups[(1, expert_id)]]
+        assert any(name.endswith("classifier.weight") for name in names)
+        assert any(name.endswith("classifier.bias") for name in names)
