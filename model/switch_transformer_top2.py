@@ -1,164 +1,319 @@
-"""Switch Transformer encoder with Top-2 token routing.
+"""Small from-scratch Top-2 Switch Transformer for text classification.
 
-Uses Hugging Face SwitchTransformers encoder blocks and experts. Sparse FFN
-layers are patched to Top-2 while retaining the original Switch parameters.
-The classifier is a shared linear head. Expert parameter names remain
-encoder.block.<layer>.layer.1.mlp.experts.expert_<id>.* for Meta-FL grouping.
+Architecture:
+- two encoder blocks, hidden size 256, four attention heads;
+- one sparse MoE FFN in the final encoder block;
+- four Top-2 routed experts;
+- every expert owns both its FFN and its independent classification head;
+- the same client/expert MetaNet weight is therefore applied to both parts
+  because both parameter sets live below the same expert module.
+
+The tokenizer may be loaded from a public Switch checkpoint, but no model
+configuration or model weights are loaded from that checkpoint.
 """
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoConfig, SwitchTransformersEncoderModel
+from transformers import SwitchTransformersConfig, SwitchTransformersEncoderModel
 
 
-# Shared architecture for both initialization modes.
-# Only encoder depth and sparse-layer count are reduced. Checkpoint dimensions
-# (hidden size, heads, FFN width, vocabulary) stay compatible; four experts
-# and Top-2 routing remain the experiment's fixed Meta-FL design.
-TEXT_SWITCH_NUM_LAYERS = 4
-TEXT_SWITCH_NUM_SPARSE_LAYERS = 2
+TEXT_SWITCH_NUM_LAYERS = 2
+TEXT_SWITCH_NUM_SPARSE_LAYERS = 1
+TEXT_SWITCH_D_MODEL = 256
+TEXT_SWITCH_D_FF = 512
+TEXT_SWITCH_NUM_HEADS = 4
+TEXT_SWITCH_NUM_EXPERTS = 4
+TEXT_SWITCH_TOP_K = 2
 
 
-def configure_shared_switch_config(config, num_experts=4):
-    """Apply one identical lightweight architecture to pretrained and scratch runs."""
-    if num_experts != 4:
-        raise ValueError("This migration keeps num_experts=4.")
+def build_small_switch_config(
+    vocab_size,
+    pad_token_id=0,
+    eos_token_id=1,
+    num_layers=TEXT_SWITCH_NUM_LAYERS,
+    d_model=TEXT_SWITCH_D_MODEL,
+    d_ff=TEXT_SWITCH_D_FF,
+    num_heads=TEXT_SWITCH_NUM_HEADS,
+    num_experts=TEXT_SWITCH_NUM_EXPERTS,
+    num_sparse_encoder_layers=TEXT_SWITCH_NUM_SPARSE_LAYERS,
+    dropout=0.1,
+):
+    """Create a compact Switch encoder config without loading a model config."""
+    if num_experts != TEXT_SWITCH_NUM_EXPERTS:
+        raise ValueError("This experiment fixes the expert count at four.")
+    if num_layers != 2 or num_sparse_encoder_layers != 1:
+        raise ValueError("The initial experiment fixes two encoder layers and one sparse layer.")
+    if d_model % num_heads != 0:
+        raise ValueError("d_model must be divisible by num_heads.")
 
-    config.num_layers = TEXT_SWITCH_NUM_LAYERS
-    config.num_sparse_encoder_layers = TEXT_SWITCH_NUM_SPARSE_LAYERS
-    # AutoConfig.__post_init__ computed this from the original 12/6 config.
-    # Recompute it after changing depth so sparse blocks remain at indices 1, 3.
-    config.encoder_sparse_step = (
-        config.num_layers // config.num_sparse_encoder_layers
+    config = SwitchTransformersConfig(
+        vocab_size=int(vocab_size),
+        d_model=int(d_model),
+        d_kv=int(d_model // num_heads),
+        d_ff=int(d_ff),
+        num_heads=int(num_heads),
+        num_layers=int(num_layers),
+        num_decoder_layers=int(num_layers),
+        num_experts=int(num_experts),
+        expert_capacity=128,
+        num_sparse_encoder_layers=int(num_sparse_encoder_layers),
+        # The decoder is not instantiated by SwitchTransformersEncoderModel.
+        # Keep a valid non-zero value because the shared config also defines
+        # decoder sparse-step metadata.
+        num_sparse_decoder_layers=1,
+        router_bias=False,
+        router_jitter_noise=0.0,
+        router_ignore_padding_tokens=True,
+        dropout_rate=float(dropout),
+        feed_forward_proj="relu",
+        pad_token_id=int(pad_token_id),
+        eos_token_id=int(eos_token_id),
+        decoder_start_token_id=int(pad_token_id),
+        use_cache=False,
     )
-    config.num_experts = num_experts
-    config.router_jitter_noise = 0.0
-    config.router_ignore_padding_tokens = True
+    config.encoder_sparse_step = max(
+        1, config.num_layers // config.num_sparse_encoder_layers
+    )
+    config.decoder_sparse_step = max(
+        1, config.num_decoder_layers // config.num_sparse_decoder_layers
+    )
     config.use_cache = False
     return config
 
 
 def _top2_sparse_forward(self, hidden_states):
-    batch, seq_len, hidden = hidden_states.shape
-    flat = hidden_states.reshape(-1, hidden)
-    logits = self.router.classifier(flat.to(self.router.classifier.weight.dtype))
-    probs = torch.softmax(logits.float(), dim=-1).to(flat.dtype)
-    top_probs, top_indices = torch.topk(probs, k=2, dim=-1)
-    top_weights = top_probs / top_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    """Top-2 token dispatch with padding-aware statistics."""
+    batch_size, sequence_length, hidden_size = hidden_states.shape
+    flat_hidden = hidden_states.reshape(-1, hidden_size)
+
+    router_logits = self.router.classifier(
+        flat_hidden.to(self.router.classifier.weight.dtype)
+    )
+    router_probs = torch.softmax(router_logits.float(), dim=-1)
+    top_weights, top_indices = torch.topk(
+        router_probs, k=TEXT_SWITCH_TOP_K, dim=-1
+    )
+    top_weights = top_weights / top_weights.sum(
+        dim=-1, keepdim=True
+    ).clamp_min(1e-12)
 
     active_mask = getattr(self, "_active_attention_mask", None)
     if active_mask is None:
-        valid = torch.ones(flat.shape[0], dtype=torch.bool, device=flat.device)
+        valid_tokens = torch.ones(
+            flat_hidden.shape[0], dtype=torch.bool, device=flat_hidden.device
+        )
     else:
-        valid = active_mask.reshape(-1).to(device=flat.device, dtype=torch.bool)
+        valid_tokens = active_mask.reshape(-1).to(
+            device=flat_hidden.device, dtype=torch.bool
+        )
 
-    one_hot = F.one_hot(top_indices, num_classes=self.router.num_experts).to(flat.dtype)
-    counts = (one_hot.sum(dim=1) * valid.unsqueeze(-1)).sum(dim=0)
-    denom = valid.sum().clamp_min(1).to(flat.dtype)
-    activation_frequency = counts / denom
+    one_hot = F.one_hot(
+        top_indices, num_classes=self.router.num_experts
+    ).to(dtype=torch.float32)
+    valid_float = valid_tokens.unsqueeze(-1).to(dtype=torch.float32)
+    expert_token_counts = (one_hot * valid_float.unsqueeze(1)).sum(dim=(0, 1))
+    valid_token_count = valid_tokens.sum().clamp_min(1)
+    activation_frequency = (
+        expert_token_counts / valid_token_count.to(dtype=torch.float32)
+    )
 
-    # Preserve the original model's straight-through expert-gradient rule:
-    # forward is gate-weighted, expert parameter gradient is not gate-scaled.
-    output = torch.zeros_like(flat)
+    # Keep the original straight-through expert-gradient convention:
+    # gate weights affect the forward value and router gradient, but do not
+    # scale the gradient received by the expert FFN.
+    hidden_output = torch.zeros_like(flat_hidden)
     for expert_id in range(self.router.num_experts):
-        positions = torch.nonzero(top_indices == expert_id, as_tuple=False)
+        positions = torch.nonzero(
+            (top_indices == expert_id) & valid_tokens.unsqueeze(1),
+            as_tuple=False,
+        )
         if positions.numel() == 0:
             continue
-        # Keep token indices and top-2 rank indices aligned while excluding padding.
-        positions = torch.nonzero((top_indices == expert_id) & valid.unsqueeze(1), as_tuple=False)
-        token_ids, rank_ids = positions[:, 0], positions[:, 1]
-        if token_ids.numel() == 0:
-            continue
-        expert = self.experts[f"expert_{expert_id}"]
-        expert_out = expert(flat.index_select(0, token_ids))
-        gate = top_weights[token_ids, rank_ids].unsqueeze(-1)
-        st_out = expert_out + expert_out.detach() * (gate - 1.0)
-        output = output.index_add(0, token_ids, st_out)
 
-    self.last_selected_experts = top_indices.detach().reshape(batch, seq_len, 2)
-    self.last_activation_frequency = activation_frequency.detach()
-    self.last_routing_weights = top_weights.detach()
-    # Keep the original coefficient unchanged: this auxiliary term is logged
-    # but multiplied by load_balance_coef=0 in the baseline training protocol.
-    expert_fraction = counts / (valid.sum().clamp_min(1) * 2).to(flat.dtype)
-    mean_prob = (probs * valid.unsqueeze(-1)).sum(dim=0) / denom
-    self.last_load_balance_loss = (
-        self.router.num_experts * (expert_fraction * mean_prob).sum()
+        token_ids = positions[:, 0]
+        rank_ids = positions[:, 1]
+        expert = self.experts[f"expert_{expert_id}"]
+        expert_input = flat_hidden.index_select(0, token_ids)
+        expert_output = expert(expert_input)
+
+        gate = top_weights[token_ids, rank_ids].to(
+            dtype=expert_output.dtype
+        ).unsqueeze(-1)
+        straight_through_output = (
+            expert_output
+            + expert_output.detach() * (gate - 1.0)
+        )
+        hidden_output = hidden_output.index_add(
+            0, token_ids, straight_through_output
+        )
+
+    # Frequency is normalized by valid token count, so its sum is Top-K (=2).
+    # The load-balancing fraction instead uses valid_token_count * Top-K.
+    expert_fraction = expert_token_counts / (
+        valid_token_count.to(dtype=torch.float32) * TEXT_SWITCH_TOP_K
     )
-    return output.reshape(batch, seq_len, hidden)
+    mean_router_probability = (
+        router_probs * valid_float
+    ).sum(dim=0) / valid_token_count.to(dtype=torch.float32)
+    load_balance_loss = self.router.num_experts * torch.sum(
+        expert_fraction * mean_router_probability
+    )
+
+    self.last_selected_experts = top_indices.detach().reshape(
+        batch_size, sequence_length, TEXT_SWITCH_TOP_K
+    )
+    self.last_activation_frequency = activation_frequency.detach()
+    # Keep this graph-connected until the model has applied the expert heads.
+    self.last_routing_weights = top_weights.reshape(
+        batch_size, sequence_length, TEXT_SWITCH_TOP_K
+    )
+    self.last_load_balance_loss = load_balance_loss
+    return hidden_output.reshape(batch_size, sequence_length, hidden_size)
 
 
 class SwitchTop2TextClassifier(nn.Module):
+    """Small Switch encoder with an independent classifier in every expert."""
+
     def __init__(
         self,
         num_classes,
-        model_name="google/switch-base-8",
-        initialization="pretrained",
-        num_experts=4,
+        vocab_size,
+        pad_token_id=0,
+        eos_token_id=1,
+        num_experts=TEXT_SWITCH_NUM_EXPERTS,
+        num_layers=TEXT_SWITCH_NUM_LAYERS,
+        d_model=TEXT_SWITCH_D_MODEL,
+        d_ff=TEXT_SWITCH_D_FF,
+        num_heads=TEXT_SWITCH_NUM_HEADS,
         dropout=0.1,
     ):
         super().__init__()
-        if num_experts != 4:
-            raise ValueError("This migration keeps the original num_experts=4.")
-        if initialization not in {"pretrained", "scratch"}:
-            raise ValueError("initialization must be pretrained or scratch")
+        if num_experts != TEXT_SWITCH_NUM_EXPERTS:
+            raise ValueError("This experiment fixes num_experts=4.")
 
-        # Apply the exact same 4-layer / 2-sparse-layer configuration before
-        # either initialization path. Pretrained and scratch differ only in
-        # whether compatible checkpoint tensors are loaded.
-        config = configure_shared_switch_config(
-            AutoConfig.from_pretrained(model_name), num_experts=num_experts
+        self.model_config = build_small_switch_config(
+            vocab_size=vocab_size,
+            pad_token_id=pad_token_id,
+            eos_token_id=eos_token_id,
+            num_layers=num_layers,
+            d_model=d_model,
+            d_ff=d_ff,
+            num_heads=num_heads,
+            num_experts=num_experts,
+            num_sparse_encoder_layers=TEXT_SWITCH_NUM_SPARSE_LAYERS,
+            dropout=dropout,
         )
-        self.model_config = config
-        if initialization == "scratch":
-            self.encoder = SwitchTransformersEncoderModel(config)
-        else:
-            self.encoder = SwitchTransformersEncoderModel.from_pretrained(
-                model_name,
-                config=config,
-                ignore_mismatched_sizes=True,
-            )
+        self.num_classes = int(num_classes)
+        self.num_experts = int(num_experts)
+        self.classifier_dropout = nn.Dropout(float(dropout))
+        self.encoder = SwitchTransformersEncoderModel(self.model_config)
 
-        # Keep the full model in FP32. The public Switch checkpoint may be
-        # stored/loaded as BF16, while the newly initialized classifier head
-        # is FP32. More importantly, the original Meta-FL update path computes
-        # and aggregates full-precision gradients; do not silently introduce
-        # mixed-precision behavior in this faithful migration.
-        self.encoder = self.encoder.float()
-
-        self.num_experts = num_experts
-        self.dropout = nn.Dropout(dropout)
-        self.classifier = nn.Linear(config.d_model, num_classes)
-
-        # Patch only sparse FFN forward functions. Architecture, attention,
-        # encoder depth, and expert MLP definitions remain Hugging Face Switch.
         self.sparse_layers = []
         for layer_id, block in enumerate(self.encoder.encoder.block):
-            ff = block.layer[-1]
-            if getattr(ff, "is_sparse", False):
-                sparse_mlp = ff.mlp
-                sparse_mlp.forward = _top2_sparse_forward.__get__(sparse_mlp, type(sparse_mlp))
-                sparse_mlp.last_selected_experts = None
-                sparse_mlp.last_activation_frequency = None
-                sparse_mlp.last_load_balance_loss = None
-                sparse_mlp.last_routing_weights = None
-                self.sparse_layers.append((layer_id, sparse_mlp))
+            feed_forward_layer = block.layer[-1]
+            if not getattr(feed_forward_layer, "is_sparse", False):
+                continue
+
+            sparse_mlp = feed_forward_layer.mlp
+            for expert_id in range(self.num_experts):
+                expert = sparse_mlp.experts[f"expert_{expert_id}"]
+                # The classification head is deliberately registered inside
+                # the expert module. It is consequently grouped and aggregated
+                # with the corresponding expert FFN parameters.
+                expert.classifier = nn.Linear(d_model, self.num_classes)
+
+            sparse_mlp.forward = _top2_sparse_forward.__get__(
+                sparse_mlp, type(sparse_mlp)
+            )
+            sparse_mlp.last_selected_experts = None
+            sparse_mlp.last_activation_frequency = None
+            sparse_mlp.last_routing_weights = None
+            sparse_mlp.last_load_balance_loss = None
+            self.sparse_layers.append((layer_id, sparse_mlp))
+
         if len(self.sparse_layers) != TEXT_SWITCH_NUM_SPARSE_LAYERS:
             raise RuntimeError(
-                "Expected exactly "
-                f"{TEXT_SWITCH_NUM_SPARSE_LAYERS} sparse encoder layers, "
-                f"found {len(self.sparse_layers)}."
+                "Expected exactly one sparse encoder layer, found "
+                f"{len(self.sparse_layers)}."
             )
+
+        self.sparse_layer_id, self.classification_moe = self.sparse_layers[-1]
+
+    def _classify_with_routed_experts(self, hidden_states, attention_mask):
+        batch_size, sequence_length, hidden_size = hidden_states.shape
+        flat_hidden = hidden_states.reshape(-1, hidden_size)
+        valid_tokens = attention_mask.reshape(-1).to(
+            device=hidden_states.device, dtype=torch.bool
+        )
+
+        selected = self.classification_moe.last_selected_experts.reshape(
+            -1, TEXT_SWITCH_TOP_K
+        )
+        routing_weights = self.classification_moe.last_routing_weights.reshape(
+            -1, TEXT_SWITCH_TOP_K
+        )
+
+        token_logits = hidden_states.new_zeros(
+            flat_hidden.shape[0], self.num_classes
+        )
+        for expert_id in range(self.num_experts):
+            positions = torch.nonzero(
+                (selected == expert_id) & valid_tokens.unsqueeze(1),
+                as_tuple=False,
+            )
+            if positions.numel() == 0:
+                continue
+
+            token_ids = positions[:, 0]
+            rank_ids = positions[:, 1]
+            expert = self.classification_moe.experts[
+                f"expert_{expert_id}"
+            ]
+            expert_features = self.classifier_dropout(
+                flat_hidden.index_select(0, token_ids)
+            )
+            expert_logits = expert.classifier(expert_features)
+
+            # The same Top-2 gate weights combine expert predictions.
+            # As with the FFN, the straight-through form prevents gate weights
+            # from shrinking the expert classifier's parameter gradients.
+            gate = routing_weights[token_ids, rank_ids].to(
+                dtype=expert_logits.dtype
+            ).unsqueeze(-1)
+            weighted_logits = (
+                expert_logits
+                + expert_logits.detach() * (gate - 1.0)
+            )
+            token_logits = token_logits.index_add(
+                0, token_ids, weighted_logits
+            )
+
+        # The output graph already contains the routing weights. Detach the
+        # diagnostic attribute so it does not retain the just-used graph.
+        self.classification_moe.last_routing_weights = (
+            self.classification_moe.last_routing_weights.detach()
+        )
+        return token_logits.reshape(
+            batch_size, sequence_length, self.num_classes
+        )
 
     def forward(self, input_ids, attention_mask):
         for _, sparse_mlp in self.sparse_layers:
             sparse_mlp._active_attention_mask = attention_mask
-        encoded = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
-        hidden = encoded.last_hidden_state
-        mask = attention_mask.unsqueeze(-1).to(hidden.dtype)
-        pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1.0)
-        logits = self.classifier(self.dropout(pooled))
-        return logits
+
+        encoded = self.encoder(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            return_dict=True,
+        )
+        token_logits = self._classify_with_routed_experts(
+            encoded.last_hidden_state, attention_mask
+        )
+
+        mask = attention_mask.unsqueeze(-1).to(token_logits.dtype)
+        pooled_logits = (token_logits * mask).sum(dim=1) / mask.sum(
+            dim=1
+        ).clamp_min(1.0)
+        return pooled_logits.float()
 
     def expert_statistics(self):
         frequencies = []
@@ -169,12 +324,24 @@ class SwitchTop2TextClassifier(nn.Module):
         return frequencies, losses
 
     def named_expert_parameter_groups(self):
+        """Return (encoder_block_id, expert_id) -> all expert-owned parameters."""
         groups = {}
-        for name, param in self.named_parameters():
-            if ".mlp.experts.expert_" in name:
-                marker = name.split(".mlp.experts.expert_", 1)[1]
-                expert_id = int(marker.split(".", 1)[0])
-                layer_id = int(name.split(".block.", 1)[1].split(".", 1)[0])
-                groups[(layer_id, expert_id)] = groups.get((layer_id, expert_id), [])
-                groups[(layer_id, expert_id)].append((name, param))
+        marker = ".mlp.experts.expert_"
+        for name, parameter in self.named_parameters():
+            if marker not in name:
+                continue
+            suffix = name.split(marker, 1)[1]
+            expert_id = int(suffix.split(".", 1)[0])
+            layer_id = int(name.split(".block.", 1)[1].split(".", 1)[0])
+            groups.setdefault((layer_id, expert_id), []).append(
+                (name, parameter)
+            )
+
+        for layer_id, _ in self.sparse_layers:
+            for expert_id in range(self.num_experts):
+                group = groups.get((layer_id, expert_id), [])
+                if not any(name.endswith("classifier.weight") for name, _ in group):
+                    raise RuntimeError(
+                        f"Expert {expert_id} in block {layer_id} has no classifier head."
+                    )
         return groups
