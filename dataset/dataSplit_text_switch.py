@@ -23,6 +23,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader, Subset
+from torch.nn.utils.rnn import pad_sequence
 from datasets import load_dataset
 
 
@@ -49,28 +50,124 @@ YELP_LOCAL_DIR_ENV = "YELP_REVIEW_FULL_DIR"
 
 
 class EncodedTextDataset(Dataset):
-    def __init__(self, rows, tokenizer, max_length=128):
-        self.texts = [str(row["text"]) for row in rows]
-        self.targets = [int(row["label"]) for row in rows]
-        self.tokenizer = tokenizer
-        self.max_length = max_length
+    """Tokenize once and store compact ragged int32 token arrays.
+
+    The previous implementation invoked the tokenizer in every __getitem__
+    call, which repeated CPU tokenization for every client and every round.
+    Here tokenization is performed once in batches; DataLoader collates each
+    mini-batch with dynamic right padding.
+    """
+
+    def __init__(
+        self,
+        rows,
+        tokenizer,
+        max_length=128,
+        tokenize_batch_size=1024,
+    ):
+        if isinstance(rows, dict):
+            texts = rows["text"]
+            labels = rows["label"]
+        else:
+            texts = [row["text"] for row in rows]
+            labels = [row["label"] for row in rows]
+
+        self.targets = np.asarray(labels, dtype=np.int64)
+        self.pad_token_id = tokenizer.pad_token_id
+        self.max_length = int(max_length)
+        if self.pad_token_id is None:
+            raise ValueError("The tokenizer must define pad_token_id.")
+
+        flat_chunks = []
+        length_chunks = []
+        total_rows = len(texts)
+        for start in range(0, total_rows, int(tokenize_batch_size)):
+            end = min(start + int(tokenize_batch_size), total_rows)
+            batch_texts = [str(text) for text in texts[start:end]]
+            encoded = tokenizer(
+                batch_texts,
+                truncation=True,
+                max_length=self.max_length,
+                padding=False,
+                add_special_tokens=True,
+            )
+            sequences = encoded["input_ids"]
+            safe_sequences = []
+            for sequence in sequences:
+                if len(sequence) == 0:
+                    fallback_id = tokenizer.eos_token_id
+                    if fallback_id is None:
+                        fallback_id = tokenizer.unk_token_id
+                    if fallback_id is None:
+                        fallback_id = self.pad_token_id
+                    sequence = [int(fallback_id)]
+                safe_sequences.append(sequence)
+
+            lengths = np.asarray(
+                [len(sequence) for sequence in safe_sequences],
+                dtype=np.int32,
+            )
+            flat = np.fromiter(
+                (token_id for sequence in safe_sequences for token_id in sequence),
+                dtype=np.int32,
+                count=int(lengths.sum()),
+            )
+            flat_chunks.append(flat)
+            length_chunks.append(lengths)
+
+        self.flat_input_ids = (
+            np.concatenate(flat_chunks)
+            if flat_chunks
+            else np.empty(0, dtype=np.int32)
+        )
+        lengths = (
+            np.concatenate(length_chunks)
+            if length_chunks
+            else np.empty(0, dtype=np.int32)
+        )
+        self.offsets = np.empty(len(lengths) + 1, dtype=np.int64)
+        self.offsets[0] = 0
+        np.cumsum(lengths, dtype=np.int64, out=self.offsets[1:])
 
     def __len__(self):
         return len(self.targets)
 
     def __getitem__(self, index):
-        item = self.tokenizer(
-            self.texts[index],
-            truncation=True,
-            max_length=self.max_length,
-            padding="max_length",
-            return_tensors="pt",
+        start = int(self.offsets[index])
+        end = int(self.offsets[index + 1])
+        token_ids = self.flat_input_ids[start:end].astype(
+            np.int64, copy=True
         )
         return {
-            "input_ids": item["input_ids"].squeeze(0),
-            "attention_mask": item["attention_mask"].squeeze(0),
+            "input_ids": torch.from_numpy(token_ids),
             "label": int(self.targets[index]),
         }
+
+
+def make_text_collate_fn(pad_token_id):
+    """Dynamically pad only to the longest sequence in each mini-batch."""
+
+    def collate_text_batch(examples):
+        sequences = [example["input_ids"] for example in examples]
+        input_ids = pad_sequence(
+            sequences,
+            batch_first=True,
+            padding_value=int(pad_token_id),
+        )
+        attention_mask = torch.zeros_like(input_ids, dtype=torch.long)
+        for row_index, sequence in enumerate(sequences):
+            attention_mask[row_index, : sequence.numel()] = 1
+        labels = torch.tensor(
+            [int(example["label"]) for example in examples],
+            dtype=torch.long,
+        )
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "label": labels,
+        }
+
+    return collate_text_batch
 
 
 def _resolve_local_parquet_files(dataset_name, data_dir=None):
@@ -232,6 +329,7 @@ def get_text_data_loaders(
     cache_dir=None,
     data_dir=None,
     verbose=True,
+    tokenize_batch_size=1024,
 ):
     if dataset_name not in DATASET_IDS:
         raise ValueError(f"Unsupported dataset {dataset_name}; choose {sorted(DATASET_IDS)}")
@@ -242,8 +340,18 @@ def get_text_data_loaders(
     train_rows = raw["train"]
     test_rows = raw["test"]
 
-    train_data = EncodedTextDataset(train_rows, tokenizer, max_length)
-    test_data = EncodedTextDataset(test_rows, tokenizer, max_length)
+    train_data = EncodedTextDataset(
+        train_rows, tokenizer, max_length, tokenize_batch_size
+    )
+    test_data = EncodedTextDataset(
+        test_rows, tokenizer, max_length, tokenize_batch_size
+    )
+    collate_fn = make_text_collate_fn(tokenizer.pad_token_id)
+    if verbose:
+        print(
+            f"[data] Tokenized once: train={len(train_data)} rows, "
+            f"test={len(test_data)} rows, max_length={max_length}"
+        )
     rng = np.random.default_rng(seed)
 
     metadata_indices, remaining_indices = _stratified_metadata_indices(
@@ -264,18 +372,21 @@ def get_text_data_loaders(
 
     metadata = Subset(train_data, metadata_indices)
     clean_metadata_targets = [train_data.targets[i] for i in metadata_indices]
-    print("Metadata class distribution:", dict(Counter(clean_metadata_targets)))
+    if verbose:
+        print(
+            "[data] Clean metadata class distribution:",
+            dict(Counter(clean_metadata_targets)),
+        )
 
     client_loaders = []
+    client_sizes = []
+    client_noise_rates = []
     for client_id, indices in enumerate(client_indices):
         noise_rate = float(rng.uniform(0.0, 1.0)) if isnoise else 0.0
         if isnoise:
             _random_label_noise(train_data, indices, noise_rate, num_classes, rng)
-        print(
-            f"Client {client_id + 1}: samples={len(indices)}, "
-            f"noise_rate={noise_rate:.6f}, "
-            f"label_distribution={dict(Counter(train_data.targets[i] for i in indices))}"
-        )
+        client_sizes.append(len(indices))
+        client_noise_rates.append(noise_rate)
         # Give each client an independent, persistent shuffle generator.
         # This makes the per-round local mini-batch sequence reproducible and
         # identical between Meta-FL and FedAvg when they use the same seed.
@@ -287,9 +398,29 @@ def get_text_data_loaders(
                 batch_size=batch_size,
                 shuffle=True,
                 generator=client_generator,
+                collate_fn=collate_fn,
             )
         )
 
-    test_loader = DataLoader(test_data, batch_size=batch_size, shuffle=False)
-    metadata_loader = DataLoader(metadata, batch_size=meta_batch_size, shuffle=False)
+    test_loader = DataLoader(
+        test_data,
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=collate_fn,
+    )
+    metadata_loader = DataLoader(
+        metadata,
+        batch_size=meta_batch_size,
+        shuffle=False,
+        collate_fn=collate_fn,
+    )
+    if verbose:
+        print(
+            f"[data] Split complete: clients={num_clients}, "
+            f"client_size_min={min(client_sizes)}, "
+            f"client_size_max={max(client_sizes)}, "
+            f"noise_rate_mean={float(np.mean(client_noise_rates)):.4f}, "
+            f"noise_rate_min={float(np.min(client_noise_rates)):.4f}, "
+            f"noise_rate_max={float(np.max(client_noise_rates)):.4f}"
+        )
     return client_loaders, test_loader, metadata_loader
