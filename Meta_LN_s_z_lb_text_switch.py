@@ -303,6 +303,13 @@ def main():
                     ce_loss, base_params, create_graph=False, retain_graph=False,
                     allow_unused=True
                 )
+                # Meta-FL uses CE-only client pseudo-gradients. Release the
+                # unused auxiliary-loss graph before retaining CPU gradients.
+                for _, sparse_mlp in model.sparse_layers:
+                    if sparse_mlp.last_load_balance_loss is not None:
+                        sparse_mlp.last_load_balance_loss = (
+                            sparse_mlp.last_load_balance_loss.detach()
+                        )
                 grads = tuple(
                     torch.zeros_like(param) if grad is None else grad.detach()
                     for param, grad in zip(base_params, grads)
